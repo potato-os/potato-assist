@@ -1,7 +1,8 @@
-"""Potato Assist controller: one model at a time, three engines, Pi telemetry.
+"""Potato Assist controller: one model at a time, three engines, a voice, Pi telemetry.
 
-Serves the chat UI and a small API on :8080 (ingress and LAN), runs llama-server on 127.0.0.1:8090,
-and proxies the OpenAI-compatible routes to it. Engines:
+Serves the chat and voice UI and a small API on :8080 (ingress and LAN), runs llama-server on a loopback port,
+and proxies the OpenAI-compatible routes to it. Text to speech (Phonon) is in voice.py, answering Home Assistant's
+Wyoming connections on :10200. Engines:
   ik      ik_llama.cpp 804ee29        Bonsai 2 (PQ2_0 / Q2_0)
   millie  millie-runtime 8b55b87 + Golem patch series 520266146a39 (hot experts on the CPU)
   llama   llama.cpp eb4e244           LFM3 / LFM3-VL (not yet in ik_llama.cpp)
@@ -28,6 +29,7 @@ import aiohttp
 from aiohttp import web
 
 from ollama_api import OllamaAPI
+from voice import Voice
 
 log = logging.getLogger("potato-assist")
 
@@ -719,10 +721,13 @@ async def on_startup(app):
     settings = app["settings"]
     model_id = settings.get("model") if settings.get("model") in MODELS else default_model()
     await app["engine"].load(model_id, settings.get("params", {}).get(model_id))
+    await app["voice"].serve_wyoming()
+    await app["voice"].start()
 
 
 async def on_cleanup(app):
     app["telemetry_task"].cancel()
+    await app["voice"].close()
     await app["engine"].unload()
     await app["client"].close()
 
@@ -734,6 +739,7 @@ def main():
     app["engine"] = engine
     app["telemetry"] = Telemetry(engine)
     app["settings"] = load_settings()
+    app["voice"] = Voice(app["settings"], save_settings, SHARE)
     app.router.add_get("/", index)
     app.router.add_get("/health", health)
     app.router.add_get("/api/status", api_status)
@@ -741,6 +747,7 @@ def main():
     app.router.add_get("/api/logs", api_logs)
     app.router.add_post("/api/load", api_load)
     app.router.add_post("/api/stop", api_stop)
+    app["voice"].register(app.router)
     app.router.add_route("*", "/v1/{tail:.*}", proxy_v1)
     OllamaAPI(app, MODELS, engine, model_file, mmproj_file, clean_params,
               lambda mid: clean_params(mid, app["settings"].get("params", {}).get(mid))).register(app.router)

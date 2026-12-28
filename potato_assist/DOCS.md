@@ -1,8 +1,9 @@
 # Potato Assist
 
-Potato Assist runs a small language model on your Raspberry Pi 5, next to Home Assistant, and connects it to Assist
-through Home Assistant's built-in **Ollama** integration. Nothing leaves your network except the one-time model
-download from Hugging Face.
+Potato Assist runs a small language model and a voice on your Raspberry Pi 5, next to Home Assistant. The model
+connects to Assist through Home Assistant's built-in **Ollama** integration, and the voice (Phonon text to speech)
+through the **Wyoming** integration. Nothing leaves your network except the one-time model downloads from Hugging
+Face.
 
 ## Requirements
 
@@ -41,15 +42,57 @@ Tips for good results with a small model:
 - The first request after Home Assistant's prompt changes (new exposed entities, new instructions) takes about 30 s;
   later requests take a few seconds.
 
-## Network port
+## Voice
 
-Home Assistant talks to the app over the internal network, so port 8080 is closed by default. Opening it in the
+Potato Assist also speaks: [Phonon 31m](https://huggingface.co/gradium/phonon-31m-en), Gradium's 31M-parameter
+English text-to-speech model, runs about 3× faster than real time on a Pi 5 and starts speaking within a fraction
+of a second. It downloads once (about 60 MB) into `/share/potato-assist/phonon` and uses about 0.25 GB of RAM.
+
+1. After the app starts, Home Assistant shows a discovered **Potato Assist** (Wyoming Protocol) under
+   **Settings → Devices & services**. Add it.
+2. In **Settings → Voice assistants**, open your assistant and choose **Potato Assist** as the text-to-speech
+   engine, with the voice **Potato Assist**.
+3. Pick the actual voice in the app's **Voice** tab: there are 38 voices, each with a ▶ sample. The choice takes
+   effect on the next reply, with no change in Home Assistant.
+
+The Voice tab also sets the speaking rate, the weight format and the number of threads, and can turn the voice off.
+Measured on a Pi 5: q8 on all cores is the fastest (0.32 s of work per second of speech, first audio after ~0.18 s);
+on a single core, f32 is the fastest (0.42 s per second, first audio after ~0.28 s) and leaves three cores to the
+model. Changing those restarts the voice, which takes a few seconds.
+
+**Your own voices.** Phonon voices are small `.safetensors` files (about 250 KB). Put one in
+`/share/potato-assist/voices` as `<name>.safetensors` and it appears in the Voice tab as `<name>`, marked as yours
+(press **Load** if the app was already running). Make or use a voice only with the speaker's consent.
+
+## Recording wake-word clips by voice
+
+To train your own wake word (for example with an openWakeWord trainer), you need recordings of yourself saying it,
+ideally through the speaker that will listen for it. Potato Assist records them by voice:
+
+1. In your voice assistant's pipeline, set **Speech-to-text** to **Potato Assist**. It passes everything to the
+   Whisper app unchanged, so recognition is the same as before.
+2. Add an automation with conversation triggers on `wake word recording saved {n} of {t}` (and `finished`, `empty`)
+   that answers with the count, so the speaker tells you how many you have.
+3. In the Voice tab, set a **Clip name** (it names the files and the ZIP) and a **Target**, and turn on
+   **Recording mode**.
+4. Say your current wake word, then the phrase: "*wake word*, hey potato". Each phrase is saved and counted instead of
+   answered. Repeat in different rooms, at different distances and in different moods.
+5. Turn **Recording mode** off, then **Download all (ZIP)**. Each clip also shows what speech to text heard, to spot a
+   bad take, and can be played or deleted.
+
+While the mode is on, everything said to that speaker after the wake word is recorded, not answered. Clips are 16 kHz
+mono WAV with the silence trimmed, kept in `/share/potato-assist/wakeword/<clip name>/`.
+
+## Network ports
+
+Home Assistant talks to the app over the internal network, so its ports are closed by default. Opening 8080 in the
 app's **Network** settings makes the chat UI, an OpenAI-compatible API (`/v1`) and an Ollama-compatible API (`/api`)
-available to your whole LAN **without a password**.
+available to your whole LAN **without a password**; opening 10200 does the same for the Wyoming voice.
 
 ## Troubleshooting
 
-- **Logs:** the app's Log tab shows engine output and download progress.
+- **Logs:** the app's Log tab shows engine output and download progress. The voice has its own log, linked from
+  the Voice tab.
 - **Engine trace:** create an empty file `debug-engine` in `/share/potato-assist`. After the next model load, the
   engine log is written in full to `/share/potato-assist/engine-debug.log`.
 - **Last request:** create an empty file `debug-ollama` in `/share/potato-assist`. Each request from Home Assistant
@@ -58,6 +101,7 @@ available to your whole LAN **without a password**.
 
 ## Licenses
 
-The app is Apache-2.0. The engines are llama.cpp, ik_llama.cpp and millie-runtime (all MIT). Each model has its own
+The app is Apache-2.0. The engines are llama.cpp, ik_llama.cpp and millie-runtime (all MIT). The voice server is
+Gradium's `ptts-openai-server` (Apache-2.0 or MIT) and Phonon 31m is Apache-2.0. Each model has its own
 license on its Hugging Face page; the LFM3 models use the LFM Open License v1.0, which limits commercial use to
 companies with under US$10 million annual revenue.

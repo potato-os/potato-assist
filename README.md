@@ -1,6 +1,6 @@
 # Potato Assist
 
-A local LLM for Home Assistant's Assist, running on your Raspberry Pi 5 as a Home Assistant app. It plugs into Home
+A local LLM and voice for Home Assistant's Assist, running on your Raspberry Pi 5 as a Home Assistant app. It plugs into Home
 Assistant's built-in Ollama integration, so Assist can answer questions about your home and control devices without
 a cloud service or a GPU. From [Potato OS](https://github.com/potato-os/core).
 
@@ -15,6 +15,9 @@ a cloud service or a GPU. From [Potato OS](https://github.com/potato-os/core).
 - About **6 seconds** per Assist request on a Pi 5, with Home Assistant's prompt cached between requests.
 - An **Ollama-compatible API** for Home Assistant's Ollama integration, an OpenAI-compatible `/v1`, and a chat UI
   with image input in the Home Assistant sidebar.
+- **A voice**: [Phonon 31m](https://huggingface.co/gradium/phonon-31m-en) text to speech over Wyoming, about 3× faster
+  than real time on a Pi 5, with 38 voices to pick from (and sample) in the app's Voice tab, plus the two voices of
+  [tiny-voca](https://huggingface.co/n4ze3m/tiny-voca), a 4.5M-parameter model that is faster still.
 - **Pi 5 telemetry** in the UI: CPU temperature, throttling, measured clock and power.
 - Other models to try: Liquid AI's LFM3-VL 2B, Bonsai 2 2B (ternary) and Millie 1.1 35B-A3B (streams from NVMe).
 
