@@ -1,5 +1,5 @@
-# Potato Assist app image: three llama.cpp-family engines built for the Raspberry Pi 5 (Cortex-A76), plus the
-# controller. CI builds it natively on arm64 runners; it can also be built on any arm64 Docker host with
+# Potato Assist app image: three llama.cpp-family engines built for the Raspberry Pi 5 (Cortex-A76), Phonon and
+# tiny-voca text to speech, plus the controller. CI builds it natively on arm64 runners; it can also be built on any arm64 Docker host with
 #   docker build -t potato-assist potato_assist
 # The engine stages build in parallel; BUILD_JOBS is per stage.
 ARG BUILD_JOBS=2
@@ -74,12 +74,32 @@ RUN git init llama \
     && git -C llama fetch --depth 1 origin "${LLAMA_CPP_SHA}" \
     && git -C llama checkout --detach FETCH_HEAD
 # Static, no BLAS, no HTTPS (models arrive through the controller); Q4_0 is repacked for the A76 at load.
+# LLAMA_USE_PREBUILT_UI: else the build downloads the latest llama.cpp web page, which stopped fitting this commit. The app
+# has its own page.
 RUN cmake -S llama -B build \
         -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
         -DGGML_NATIVE=OFF -DGGML_LTO=ON -DGGML_OPENMP=ON -DGGML_CPU_KLEIDIAI=OFF \
-        -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF \
+        -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
         "-DCMAKE_C_FLAGS=${CPU_FLAGS}" "-DCMAKE_CXX_FLAGS=${CPU_FLAGS}" \
     && cmake --build build --config Release -j "${BUILD_JOBS}" --target llama-server
+
+# ---- text to speech: Gradium's Phonon server (Apache-2.0 / MIT), as published by xn-ptts' CI, pinned by digest.
+# It downloads Phonon 31m (Apache-2.0) from Hugging Face on first start, into /share/potato-assist/phonon.
+FROM ghcr.io/gradium-ai/ptts-openai-server:0.7.0@sha256:806af0149e6520c8dec95f21c7847d7728c5ecff22b83b61f25e1c782705f5d9 AS phonon
+
+# ---- text to speech, second engine: tiny-voca (Apache-2.0) runs in the controller on Debian's ONNX Runtime. This
+# stage fetches its phonemizer, dizione (Apache-2.0), pinned and checked; the model downloads on first use (tinyvoca.py).
+FROM debian:trixie-slim AS dizione
+ARG DIZIONE_SHA=8cd889e4de7be6bd1dd2e6891344a0729fa14dd4
+ARG DIZIONE_ARCHIVE_SHA256=3ea4e282b8f0f6f38b2199bf2a85e784fcd78f3b08f2ceb2ceafcbcb338ddf35
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/dizione.tar.gz "https://github.com/n4ze3m/dizione/archive/${DIZIONE_SHA}.tar.gz" \
+    && echo "${DIZIONE_ARCHIVE_SHA256}  /tmp/dizione.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/dizione.tar.gz -C /tmp \
+    && mkdir -p /opt/dizione \
+    && cp -r "/tmp/dizione-${DIZIONE_SHA}/src/dizione" "/tmp/dizione-${DIZIONE_SHA}/LICENSE" /opt/dizione/
 
 # ---- the app
 FROM debian:trixie-slim
@@ -87,16 +107,20 @@ ARG CPU_FLAGS
 ARG IK_LLAMA_SHA=804ee29c28a5e892df6e84941cb78628ed4c266c
 ARG MILLIE_SHA=8b55b878dece729827039460741340c46c2bf153
 ARG LLAMA_CPP_SHA=eb4e244be77a906a183cd4a00fd51d9ad3200955
+ARG DIZIONE_SHA=8cd889e4de7be6bd1dd2e6891344a0729fa14dd4
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 curl ca-certificates jq python3 python3-aiohttp python3-yaml \
+        libmp3lame0 libopus0 python3-numpy python3-onnxruntime \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ik /src/build/bin/llama-server /opt/engines/ik/
 COPY --from=millie /src/build/bin/llama-server /opt/engines/millie/
 COPY --from=llama /src/build/bin/llama-server /opt/engines/llama/
+COPY --from=phonon /usr/local/bin/ptts-openai-server /opt/phonon/
+COPY --from=dizione /opt/dizione /opt/dizione
 COPY www /www
-COPY controller.py ollama_api.py grouped_context.py json_schema_to_grammar.py run.sh /
-RUN chmod 755 /run.sh /opt/engines/*/* \
-    && echo "CPU_FLAGS=${CPU_FLAGS} IK_LLAMA_SHA=${IK_LLAMA_SHA} MILLIE_SHA=${MILLIE_SHA} LLAMA_CPP_SHA=${LLAMA_CPP_SHA}" \
+COPY controller.py ollama_api.py grouped_context.py json_schema_to_grammar.py voice.py wakeword.py tinyvoca.py run.sh /
+RUN chmod 755 /run.sh /opt/engines/*/* /opt/phonon/* \
+    && echo "CPU_FLAGS=${CPU_FLAGS} IK_LLAMA_SHA=${IK_LLAMA_SHA} MILLIE_SHA=${MILLIE_SHA} LLAMA_CPP_SHA=${LLAMA_CPP_SHA} PHONON=ptts-openai-server-0.7.0 DIZIONE_SHA=${DIZIONE_SHA}" \
         > /etc/potato-assist-build
 
 CMD ["/run.sh"]

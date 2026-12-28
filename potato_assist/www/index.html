@@ -143,13 +143,113 @@
   .attach img { height: 56px; border-radius: 10px; border: 1px solid var(--border); }
   details.sys { font-size: 13px; color: var(--text-muted); }
   details.sys textarea { margin-top: 6px; border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+  /* dashboard top bar */
+  .topbar { max-width: 1280px; margin: 0 auto; padding: 14px 16px 0; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 19px; letter-spacing: -0.01em; }
+  .brand-logo { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; font-size: 19px;
+    background: linear-gradient(135deg, #f5c26b, #d98b2b); box-shadow: 0 6px 16px rgba(217, 139, 43, 0.35); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .topbar .tabs { margin-left: auto; }
+  .layout.wide { grid-template-columns: 1fr; }
+  .pi-view { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .rec-progress { height: 10px; border-radius: 999px; background: var(--panel-muted); overflow: hidden; margin-top: 8px; }
+  .rec-progress > div { height: 100%; background: linear-gradient(90deg, #f5c26b, #d98b2b); width: 0; transition: width 0.4s; }
+  .rec-count { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .rec-list { margin-top: 10px; display: grid; gap: 4px; max-height: 260px; overflow: auto; }
+  .rec-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 4px 6px; border-radius: 10px; background: var(--panel-muted); }
+  .rec-item span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .rec-item button { width: 26px; height: 26px; font-size: 10px; }
+  .rec-live { display: inline-flex; align-items: center; gap: 6px; color: var(--metric-critical); font-weight: 700; font-size: 12px; }
+  .rec-live::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--metric-critical); animation: pulse 0.8s ease-in-out infinite alternate; }
+  /* view switch */
+  .tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 14px; background: color-mix(in srgb, var(--panel) 92%, transparent);
+    border: 1px solid var(--border); box-shadow: var(--shadow-soft); align-self: flex-start; }
+  .tab { border: none; background: transparent; color: var(--text-muted); font: inherit; font-weight: 600; font-size: 14px;
+    padding: 7px 16px; border-radius: 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; }
+  .tab[aria-selected=true] { background: var(--user-bg); color: #fff; box-shadow: 0 6px 16px rgba(30, 103, 222, 0.28); }
+  .tab .dot { width: 7px; height: 7px; }
+  /* voice view */
+  .voice-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; }
+  @media (max-width: 1100px) { .voice-grid { grid-template-columns: 1fr; } }
+  .voice-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .hero { position: relative; overflow: hidden; padding: 18px; }
+  .hero::before { content: ""; position: absolute; inset: -40% -10% auto auto; width: 320px; height: 320px; border-radius: 50%;
+    background: radial-gradient(circle, var(--bg-grad-b), transparent 70%); pointer-events: none; }
+  .hero-top { display: flex; align-items: center; gap: 14px; position: relative; }
+  .avatar { width: 54px; height: 54px; border-radius: 16px; display: grid; place-items: center; flex: none; color: #fff;
+    font-weight: 800; font-size: 19px; letter-spacing: 0.02em; box-shadow: 0 8px 20px rgba(19, 37, 74, 0.18); }
+  .avatar.sm { width: 38px; height: 38px; border-radius: 12px; font-size: 14px; }
+  .hero-name { font-size: 22px; font-weight: 800; line-height: 1.15; }
+  .hero-sub { font-size: 13px; color: var(--text-muted); margin-top: 2px; }
+  .eq { display: inline-flex; gap: 3px; align-items: flex-end; height: 18px; margin-left: auto; }
+  .eq > i { width: 4px; border-radius: 2px; background: var(--focus); height: 4px; opacity: 0.35; }
+  .eq.on > i { opacity: 1; animation: eq 0.9s ease-in-out infinite; }
+  .eq.on > i:nth-child(2) { animation-delay: -0.3s; } .eq.on > i:nth-child(3) { animation-delay: -0.6s; }
+  .eq.on > i:nth-child(4) { animation-delay: -0.15s; } .eq.on > i:nth-child(5) { animation-delay: -0.45s; }
+  @keyframes eq { 0%, 100% { height: 4px; } 50% { height: 18px; } }
+  .try { margin-top: 14px; position: relative; display: flex; flex-direction: column; gap: 8px; }
+  .try textarea { border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px; background: var(--panel); min-height: 64px; }
+  .try textarea:focus { border-color: var(--focus); }
+  .try-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .phrases { display: flex; gap: 6px; flex-wrap: wrap; }
+  .phrase { border: 1px dashed var(--border); background: transparent; color: var(--text-muted); border-radius: 999px; padding: 4px 10px;
+    font: inherit; font-size: 12px; cursor: pointer; }
+  .phrase:hover { color: var(--text); border-color: var(--focus); }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; position: relative; }
+  .stat { background: var(--panel-muted); border-radius: 12px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
+  .stat span { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .gallery-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gallery-head input[type=search] { flex: 1; min-width: 140px; border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px;
+    background: var(--panel); color: var(--text); font: inherit; font-size: 13px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .seg button { border: none; background: var(--panel); color: var(--text-muted); font: inherit; font-size: 12.5px; padding: 6px 10px; cursor: pointer; }
+  .seg button[aria-pressed=true] { background: var(--status-bg); color: var(--status-text); font-weight: 700; }
+  .voices { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 8px; margin-top: 10px;
+    max-height: 430px; overflow: auto; padding: 2px; }
+  .vcard { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--border); border-radius: 14px;
+    background: var(--panel); cursor: pointer; transition: border-color 0.15s, transform 0.15s; min-width: 0; }
+  .vcard:hover { border-color: var(--focus); transform: translateY(-1px); }
+  .vcard.selected { border-color: var(--ok); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 35%, transparent); }
+  .vcard .vname { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vcard .vtag { font-size: 11px; color: var(--text-muted); }
+  .vcard.custom { background: linear-gradient(135deg, color-mix(in srgb, var(--bg-grad-b) 60%, var(--panel)), var(--panel)); }
+  .vcard .vtext { min-width: 0; flex: 1; }
+  .play { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--border); background: var(--panel-muted); color: var(--text);
+    display: grid; place-items: center; cursor: pointer; flex: none; font-size: 11px; }
+  .play:hover { border-color: var(--focus); color: var(--focus); }
+  .play.busy { animation: pulse 0.7s ease-in-out infinite alternate; }
+  .slider { width: 100%; accent-color: var(--focus); }
+  .slider-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); }
+  .switch { position: relative; width: 40px; height: 22px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--border); transition: 0.2s; cursor: pointer; }
+  .switch span::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: 0.2s; }
+  .switch input:checked + span { background: var(--ok); }
+  .switch input:checked + span::after { transform: translateX(18px); }
+  .steps { margin: 6px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
+  .steps b { color: var(--text); }
+  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; background: var(--panel-muted); padding: 1px 5px; border-radius: 6px; }
   a { color: var(--focus); }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<div class="layout">
-  <aside>
+<header class="topbar">
+  <div class="brand"><div class="brand-logo" aria-hidden="true">🥔</div>Potato Assist</div>
+  <div class="chips">
+    <span class="status" title="Language model"><span id="chipLlmDot" class="dot"></span><span id="chipLlm">LLM …</span></span>
+    <span class="status" title="Voice"><span id="voiceTabDot" class="dot"></span><span id="chipVoice">Voice …</span></span>
+    <span class="status" title="Pi 5"><span id="chipPi">Pi …</span></span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab" role="tab" id="tabChat" aria-selected="true" type="button">LLM</button>
+    <button class="tab" role="tab" id="tabVoice" aria-selected="false" type="button">Voice</button>
+    <button class="tab" role="tab" id="tabPi" aria-selected="false" type="button">Pi</button>
+  </nav>
+</header>
+<div class="layout" id="layout">
+  <aside id="llmAside">
     <section class="card">
       <div class="card-title"><span>Model</span><span class="status"><span id="dot" class="dot"></span><span id="stateText">…</span></span></div>
       <select id="modelSelect"></select>
@@ -165,7 +265,7 @@
       <div class="small muted" style="margin-top:8px"><span id="engineLabel"></span> · <a href="api/logs" target="_blank">engine log</a></div>
     </section>
 
-    <section class="card">
+    <section class="card" id="runtimeCard">
       <div class="card-title"><span>Pi Runtime</span><button id="detailsToggle" class="ghost-btn" type="button">Show details</button></div>
       <div id="compact" class="runtime-compact">Reading…</div>
       <svg id="spark" class="spark" viewBox="0 0 300 44" preserveAspectRatio="none" aria-label="CPU temperature, last 3 minutes"></svg>
@@ -210,6 +310,8 @@
   </aside>
 
   <main>
+    <div id="piView" class="pi-view" hidden></div>
+    <div id="chatView" style="display:contents">
     <section id="messages" class="messages"><div class="empty" id="empty">Load a model, then send a message.</div></section>
     <form id="composer" class="composer">
       <textarea id="prompt" rows="3" placeholder="Message the model… (Enter to send, Shift+Enter for a new line)"></textarea>
@@ -232,6 +334,104 @@
         </div>
       </div>
     </form>
+    </div>
+
+    <div id="voiceView" class="voice-grid" hidden>
+      <div class="voice-col">
+        <section class="card hero">
+          <div class="hero-top">
+            <div id="heroAvatar" class="avatar">?</div>
+            <div>
+              <div id="heroName" class="hero-name">Voice</div>
+              <div id="heroSub" class="hero-sub">Phonon text to speech, on this Pi</div>
+            </div>
+            <div id="eq" class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+          <div class="try">
+            <textarea id="tryText" rows="2">Good evening. The living room lights are off and it's twenty one degrees in the bedroom.</textarea>
+            <div class="phrases" id="phrases"></div>
+            <div class="try-row">
+              <button id="speakBtn" class="primary-btn" type="button">Speak</button>
+              <button id="stopAudio" class="ghost-btn" type="button" hidden>Stop</button>
+              <span id="voiceMsg" class="status-msg" style="margin:0"></span>
+            </div>
+          </div>
+          <div class="stats">
+            <div class="stat"><span>First audio</span><b id="stFirst">--</b></div>
+            <div class="stat"><span>Ready in</span><b id="stTotal">--</b></div>
+            <div class="stat"><span>Requests from HA</span><b id="stReq">0</b></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><span>Voices</span><span id="voiceCount" class="small muted"></span></div>
+          <div class="gallery-head">
+            <input id="voiceSearch" type="search" placeholder="Search voices">
+            <div class="seg" role="group" aria-label="Voice kind">
+              <button type="button" data-kind="everyday" aria-pressed="true">Everyday</button>
+              <button type="button" data-kind="character" aria-pressed="false">Characters</button>
+              <button type="button" data-kind="all" aria-pressed="false">All</button>
+            </div>
+          </div>
+          <div id="voices" class="voices"></div>
+          <div class="btn-row" style="margin-top:8px"><button id="reloadVoices" class="ghost-btn" type="button" hidden>Load new voices</button></div>
+          <div class="small muted" style="margin-top:8px">Click a voice to use it everywhere Potato Assist speaks; ▶ plays a sample first.
+            Your own Phonon voice files (<code>name.safetensors</code>) go in <code>/share/potato-assist/voices</code>.
+            The two <b>tiny-voca</b> voices are a separate, much smaller model (4.5M parameters, American English); the first use downloads it (~27 MB).</div>
+        </section>
+      </div>
+
+      <div class="voice-col">
+        <section class="card">
+          <div class="card-title"><span>Settings</span><span class="status"><span id="vDot" class="dot"></span><span id="vState">…</span></span></div>
+          <div class="field"><div class="field-row"><span>Voice output</span>
+            <label class="switch"><input id="vEnabled" type="checkbox"><span></span></label></div>
+            <span class="help">Off stops Phonon and frees its ~0.25 GB; Home Assistant then has no Potato Assist voice.</span></div>
+          <div class="field"><div class="field-row"><span>Speaking rate</span><b id="speedVal" class="small">Normal</b></div>
+            <input id="vSpeed" class="slider" type="range" min="-0.5" max="0.5" step="0.05">
+            <div class="slider-labels"><span>Faster</span><span>Normal</span><span>Slower</span></div>
+            <span class="help">Small changes sound best; large ones make speech less reliable.</span></div>
+          <div class="field"><div class="field-row"><span>Weights</span>
+            <select id="vQuant"><option value="q8">q8 (default)</option><option value="q4k">q4k</option><option value="f32">f32</option></select></div>
+            <span class="help">Phonon only. q8 is the fastest on a Pi 5 (~3× faster than real time on 4 cores). On 1 core, f32 is faster than any quantized format.</span></div>
+          <div class="field"><div class="field-row"><span>Threads</span>
+            <select id="vThreads"><option value="0">All cores</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>
+            <span class="help">One core (best with f32) is still ~2.4× faster than real time, and leaves the rest to the LLM.</span></div>
+          <div class="btn-row"><button id="vSave" class="primary-btn" type="button" disabled>Apply</button>
+            <span id="vSaveMsg" class="small muted" style="align-self:center"></span></div>
+          <div class="small muted" style="margin-top:8px"><span id="vEngine">Phonon 31m · ptts-openai-server 0.7.0 · tiny-voca (ONNX Runtime)</span> · <a href="api/voice/logs" target="_blank">voice log</a></div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><span>Home Assistant</span><span id="haState" class="small muted"></span></div>
+          <ol class="steps muted">
+            <li>Settings → Devices &amp; services: add the discovered <b>Potato Assist</b> (Wyoming).</li>
+            <li>Settings → Voice assistants → your assistant → Text-to-speech: <b>Potato Assist</b>.</li>
+            <li>Voice: <b>Potato Assist</b>. The voice itself is the one chosen here.</li>
+          </ol>
+          <div id="haLast" class="small muted" style="margin-top:8px"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><span>Wake-word recordings</span><span id="recLive" class="rec-live" hidden>recording</span></div>
+          <div class="field" style="margin-top:0"><div class="field-row"><span><b>Recording mode</b></span>
+            <label class="switch"><input id="recEnabled" type="checkbox"><span></span></label></div>
+            <span id="recModeHelp" class="help"></span></div>
+          <div style="display:flex; align-items:baseline; gap:8px; margin-top:10px"><span id="recCount" class="rec-count">0</span>
+            <span class="muted small">of <span id="recTarget">50</span> clips</span></div>
+          <div class="rec-progress"><div id="recBar"></div></div>
+          <div class="field"><div class="field-row"><span>Clip name</span><input id="recPhrase" type="text" placeholder="wake word" style="width:150px;border:1px solid var(--border);border-radius:10px;padding:6px 8px;background:var(--panel);color:var(--text);font:inherit;font-size:13px"></div>
+            <span class="help">Names the files and the ZIP, e.g. the phrase you are recording. Each name keeps its own set of clips.</span></div>
+          <div class="field"><div class="field-row"><span>Target</span><input id="recTargetIn" type="number" min="1" max="500" step="5"></div></div>
+          <div class="btn-row"><button id="recSave" class="ghost-btn" type="button">Save</button>
+            <a id="recZip" class="primary-btn" href="api/wakeword/zip" download style="text-decoration:none">Download all (ZIP)</a>
+            <button id="recDeleteAll" class="ghost-btn" type="button">Delete all</button></div>
+          <div id="recList" class="rec-list"></div>
+          <div class="small muted" style="margin-top:8px">Clips are 16 kHz mono WAV from the speaker's own microphones, silence trimmed,
+            kept on this Pi in <code id="recFolder"></code>. They need this pipeline's speech to text set to <b>Potato Assist</b>.</div>
+        </section>
+      </div>
+    </div>
   </main>
 </div>
 
@@ -272,6 +472,8 @@
     $('statusMsg').textContent = msg;
     $('statusMsg').className = `status-msg ${e.state === 'error' ? 'error' : ''}`;
     $('engineLabel').textContent = e.engine ? status.engines[e.engine] : 'no engine running';
+    $('chipLlmDot').className = `dot ${e.state}`;
+    $('chipLlm').textContent = e.state === 'ready' ? label : `LLM ${$('stateText').textContent.toLowerCase()}`;
     $('send').disabled = e.state !== 'ready' || !!controller;
   }
 
@@ -366,6 +568,7 @@
       ` · Fan <b>${s.fan_rpm ?? '--'}</b> rpm · App RAM <b>${gib(s.app_used_mib)}</b> · Free <b>${gib(s.mem_available_mib)}</b>` +
       ` · Throttle <b class="${fw.throttled_now?.length ? 'm-critical' : ''}">${thrNow}</b>` +
       (fw.pmic_rails_watts ? ` · <b>${fw.pmic_rails_watts} W</b>` : '');
+    $('chipPi').innerHTML = `<b class="${level(temp)}">${temp.toFixed(0)} °C</b>&nbsp;· ${s.cpu_pct}% CPU · ${gib(s.mem_available_mib)} free`;
     $('d-cpu').textContent = `${s.cpu_pct}%`;
     $('d-cores').innerHTML = `<span class="bars">${s.cores_pct.map((p) => `<div title="${p}%" style="height:${Math.max(2, p * 0.22)}px"></div>`).join('')}</span>`;
     $('d-clock').textContent = `${s.cores_mhz.join('/')} / ${fw.arm_mhz_measured ?? '--'} MHz`;
@@ -571,6 +774,261 @@
     $('messages').replaceChildren($('empty'));
     $('empty').hidden = false;
   });
+
+
+  // ---------------------------------------------------------------- views
+  // Three tabs: LLM (model + chat, the Pi LLM page), Voice, Pi (telemetry). The Pi Runtime card moves between the
+  // LLM sidebar (compact) and the Pi tab (details open).
+  function showView(name) {
+    if (!['chat', 'voice', 'pi'].includes(name)) name = 'chat';
+    $('tabChat').setAttribute('aria-selected', String(name === 'chat'));
+    $('tabVoice').setAttribute('aria-selected', String(name === 'voice'));
+    $('tabPi').setAttribute('aria-selected', String(name === 'pi'));
+    $('chatView').style.display = name === 'chat' ? 'contents' : 'none';
+    $('voiceView').hidden = name !== 'voice';
+    $('piView').hidden = name !== 'pi';
+    $('llmAside').hidden = name !== 'chat';
+    $('layout').classList.toggle('wide', name !== 'chat');
+    const card = $('runtimeCard');
+    if (name === 'pi') {
+      $('piView').append(card);
+      $('details').hidden = false; $('detailsToggle').textContent = 'Hide details';
+    } else if (card.parentElement !== $('llmAside')) {
+      $('llmAside').append(card);
+      $('details').hidden = true; $('detailsToggle').textContent = 'Show details';
+    }
+    try { localStorage.setItem('potato-view', name); } catch {}
+    if (name === 'voice') refreshVoice();
+  }
+  $('tabChat').addEventListener('click', () => showView('chat'));
+  $('tabVoice').addEventListener('click', () => showView('voice'));
+  $('tabPi').addEventListener('click', () => showView('pi'));
+
+  // ---------------------------------------------------------------- voice
+  let voice = null;       // last /api/voice
+  let vEdit = null;       // settings being edited (speed, quant, threads, enabled)
+  let vKind = 'everyday';
+  let audio = null;
+  const SAMPLE = "Hi, I'm your Potato Assist voice. The kitchen light is on.";
+  const PHRASES = ['The front door is locked.', "It's eighteen degrees and the heating is off.", 'Your shopping list has milk, eggs and coffee.',
+    "Sorry, I couldn't find a device called garage heater."];
+  for (const p of PHRASES) {
+    const b = document.createElement('button');
+    b.className = 'phrase'; b.type = 'button'; b.textContent = p;
+    b.addEventListener('click', () => { $('tryText').value = p; speak(p); });
+    $('phrases').append(b);
+  }
+  const isCustom = (n) => (voice?.custom || []).some((c) => c.toLowerCase() === n.toLowerCase());
+  const isTiny = (n) => (voice?.tiny?.voices || []).some((c) => c.toLowerCase() === n.toLowerCase());
+  const isCharacter = (n) => !isCustom(n) && !isTiny(n) && (/\s/.test(n) || /^the\b/i.test(n));
+  const tinyLabel = (n) => `tiny-voca · ${voice?.tiny?.labels?.[n] || ''}`;
+  function hue(name) { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
+  function initials(name) {
+    if (name === 'default') return 'D';
+    if (/^tiny-voca /i.test(name)) return 'T' + name.slice(-2, -1);
+    const w = name.replace(/^the\s+/i, '').split(/[\s-]+/).filter(Boolean);
+    return (w[0][0] + (w[1]?.[0] || '')).toUpperCase();
+  }
+  function paintAvatar(el, name) {
+    const h = hue(name);
+    el.textContent = initials(name);
+    el.style.background = `linear-gradient(135deg, hsl(${h} 70% 52%), hsl(${(h + 40) % 360} 75% 42%))`;
+  }
+  const fmtS = (x) => x == null ? '--' : `${x.toFixed(2)} s`;
+  const speedLabel = (v) => Math.abs(v) < 0.001 ? 'Normal' : v < 0 ? `Faster (${v})` : `Slower (+${v})`;
+
+  async function refreshVoice() {
+    try { voice = await (await fetch('api/voice', { cache: 'no-store' })).json(); } catch { return; }
+    const st = voice.state;
+    $('voiceTabDot').className = `dot ${st === 'ready' ? 'ready' : st === 'error' ? 'error' : st === 'starting' ? 'loading' : ''}`;
+    $('chipVoice').textContent = st === 'ready' ? `Voice: ${voice.voice_in_use}` : `Voice ${st}`;
+    if ($('voiceView').hidden) return;
+    const label = { ready: 'Ready', starting: 'Starting', error: 'Error', off: 'Off', stopped: 'Stopped' }[st] || st;
+    $('vDot').className = `dot ${st === 'ready' ? 'ready' : st === 'error' ? 'error' : st === 'starting' ? 'loading' : ''}`;
+    $('vState').textContent = label;
+    const s = voice.settings;
+    const name = s.voice;
+    $('heroName').textContent = name === 'default' ? 'Default voice' : name;
+    paintAvatar($('heroAvatar'), name);
+    const tiny = voice.tiny || {};
+    const tinySub = { 'ready-to-download': `downloads ~${tiny.download_mb} MB on first use`, downloading: `downloading the model (~${tiny.download_mb} MB)…`,
+      loading: 'loading…', ready: `loaded in ${tiny.load_seconds}s`, error: tiny.message }[tiny.state] || tiny.state;
+    $('heroSub').textContent = st === 'ready'
+      ? (isTiny(name) ? `tiny-voca 4.5M · ${tinyLabel(name).split(' · ')[1]} · ${speedLabel(s.speed).toLowerCase()} · ${tinySub}`
+        : `Phonon 31m · ${s.quant} · ${speedLabel(s.speed).toLowerCase()}${voice.ready_seconds ? ` · started in ${voice.ready_seconds}s` : ''}`)
+      : (voice.message || (st === 'starting' ? 'Starting Phonon… the first start downloads the model (~60 MB).' : label));
+    $('voiceMsg').textContent = voice.message && st === 'ready' ? voice.message : (isTiny(name) && tiny.state === 'error' ? tiny.message : '');
+    $('speakBtn').disabled = st !== 'ready';
+    $('stReq').textContent = voice.requests;
+    if (voice.last) { $('stFirst').textContent = fmtS(voice.last.first_audio_s); $('stTotal').textContent = fmtS(voice.last.total_s); }
+    if (!vEdit) {
+      $('vEnabled').checked = s.enabled; $('vSpeed').value = s.speed; $('vQuant').value = s.quant; $('vThreads').value = String(s.threads);
+      $('speedVal').textContent = speedLabel(s.speed);
+    }
+    const w = voice.wyoming;
+    $('haState').textContent = w.announced ? 'announced to HA' : 'not announced yet';
+    const last = voice.last && voice.last.source === 'Home Assistant' ? voice.last : null;
+    $('haLast').textContent = last
+      ? `Last HA reply: ${last.chars} characters, first audio ${fmtS(last.first_audio_s)}, ${fmtS(last.audio_s)} of speech, done in ${fmtS(last.total_s)} (${new Date(last.time * 1000).toLocaleTimeString()}).`
+      : `Wyoming: tcp://${w.host}:${w.port} · voice name “${w.voice_name}”`;
+    renderVoices();
+  }
+
+  let rendered = '';
+  function renderVoices() {
+    const q = $('voiceSearch').value.trim().toLowerCase();
+    const all = [...(voice?.tiny?.voices || []), ...(voice?.voices || [])];
+    const list = all.filter((n) => (vKind === 'all' || (vKind === 'character') === isCharacter(n)) && n.toLowerCase().includes(q))
+      .sort((a, b) => (isCustom(b) - isCustom(a)) || (isTiny(b) - isTiny(a)) || (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
+    const pending = voice?.custom_pending || [];
+    $('reloadVoices').hidden = !pending.length;
+    $('reloadVoices').textContent = `Load ${pending.join(', ')}`;
+    const key = JSON.stringify([list, voice?.settings.voice, pending]);
+    if (key === rendered) return;
+    rendered = key;
+    $('voiceCount').textContent = `${list.length} of ${all.length}`;
+    const box = $('voices');
+    box.replaceChildren();
+    for (const n of list) {
+      const card = document.createElement('div');
+      card.className = `vcard${isCustom(n) ? ' custom' : ''}${n.toLowerCase() === voice.settings.voice.toLowerCase() ? ' selected' : ''}`;
+      card.title = `Use ${n}`;
+      const av = document.createElement('div'); av.className = 'avatar sm'; paintAvatar(av, n);
+      const t = document.createElement('div'); t.className = 'vtext';
+      t.innerHTML = `<div class="vname"></div><div class="vtag"></div>`;
+      t.lastChild.textContent = isCustom(n) ? '★ your voice' : isTiny(n) ? tinyLabel(n) : n === 'default' ? 'model default' : isCharacter(n) ? 'character' : 'everyday';
+      t.firstChild.textContent = n;
+      const play = document.createElement('button'); play.className = 'play'; play.type = 'button'; play.textContent = '▶'; play.title = `Play ${n}`;
+      play.addEventListener('click', (e) => { e.stopPropagation(); speak(SAMPLE, n, play); });
+      card.append(av, t, play);
+      card.addEventListener('click', () => chooseVoice(n));
+      box.append(card);
+    }
+  }
+  $('voiceSearch').addEventListener('input', renderVoices);
+  for (const b of document.querySelectorAll('.seg button')) {
+    b.addEventListener('click', () => {
+      vKind = b.dataset.kind;
+      for (const o of document.querySelectorAll('.seg button')) o.setAttribute('aria-pressed', String(o === b));
+      rendered = ''; renderVoices();
+    });
+  }
+
+  $('reloadVoices').addEventListener('click', async () => {
+    $('reloadVoices').disabled = true;
+    await fetch('api/voice/reload', { method: 'POST' });
+    $('reloadVoices').disabled = false;
+    rendered = ''; refreshVoice();
+  });
+
+  async function chooseVoice(name) {
+    await fetch('api/voice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice: name }) });
+    await refreshVoice();
+  }
+
+  async function speak(text, voiceName, btn) {
+    text = (text || $('tryText').value).trim();
+    if (!text) return;
+    audio?.pause();
+    btn?.classList.add('busy');
+    $('speakBtn').disabled = true;
+    $('voiceMsg').textContent = 'Speaking…';
+    const t0 = performance.now();
+    try {
+      const r = await fetch('api/voice/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice: voiceName }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+      const blob = await r.blob();
+      const ready = (performance.now() - t0) / 1000;
+      audio = new Audio(URL.createObjectURL(blob));
+      audio.addEventListener('ended', () => { $('eq').classList.remove('on'); $('stopAudio').hidden = true; });
+      await audio.play();
+      $('eq').classList.add('on'); $('stopAudio').hidden = false;
+      $('stTotal').textContent = fmtS(ready);
+      $('voiceMsg').textContent = `${voiceName || voice.voice_in_use} · ${text.length} characters, ready in ${ready.toFixed(2)} s`;
+    } catch (err) { $('voiceMsg').textContent = `Could not speak: ${err.message || err}`; }
+    finally { btn?.classList.remove('busy'); $('speakBtn').disabled = voice?.state !== 'ready'; refreshVoice(); }
+  }
+  $('speakBtn').addEventListener('click', () => speak());
+  $('stopAudio').addEventListener('click', () => { audio?.pause(); $('eq').classList.remove('on'); $('stopAudio').hidden = true; });
+  $('tryText').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) speak(); });
+
+  function editVoice() {
+    vEdit = { enabled: $('vEnabled').checked, speed: Number($('vSpeed').value), quant: $('vQuant').value, threads: Number($('vThreads').value) };
+    $('speedVal').textContent = speedLabel(vEdit.speed);
+    const s = voice?.settings || {};
+    const changed = Object.keys(vEdit).some((k) => vEdit[k] !== s[k]);
+    $('vSave').disabled = !changed;
+    $('vSaveMsg').textContent = changed ? 'Applying restarts the voice (a few seconds).' : '';
+    if (!changed) vEdit = null;
+  }
+  for (const id of ['vEnabled', 'vSpeed', 'vQuant', 'vThreads']) $(id).addEventListener('input', editVoice);
+  $('vSave').addEventListener('click', async () => {
+    if (!vEdit) return;
+    $('vSave').disabled = true;
+    $('vSaveMsg').textContent = 'Restarting the voice…';
+    await fetch('api/voice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(vEdit) });
+    vEdit = null;
+    $('vSaveMsg').textContent = '';
+    refreshVoice();
+  });
+
+  setInterval(refreshVoice, 2000);
+
+  // ---------------------------------------------------------------- wake-word recordings
+  // Recording mode: while on, every utterance after the wake word is saved as a clip and the speaker says the count.
+  let rec = null, recAudio = null, recRendered = '';
+  async function refreshRec() {
+    try { rec = await (await fetch('api/wakeword', { cache: 'no-store' })).json(); } catch { return; }
+    if ($('voiceView').hidden) return;
+    $('recCount').textContent = rec.count; $('recTarget').textContent = rec.target;
+    $('recBar').style.width = `${Math.min(100, 100 * rec.count / rec.target)}%`;
+    $('recLive').hidden = !rec.enabled; $('recFolder').textContent = rec.folder;
+    $('recEnabled').checked = rec.enabled;
+    $('recModeHelp').textContent = rec.enabled
+      ? 'On: everything said after the wake word is saved instead of answered. Say the wake word, then the phrase, as often as you like; the speaker tells you the count. Turn this off when you are done.'
+      : 'Off: the speaker answers as usual. Turn it on, then say the wake word followed by the phrase you want recorded.';
+    $('recZip').style.pointerEvents = rec.count ? '' : 'none';
+    $('recZip').style.opacity = rec.count ? '' : '0.5';
+    if (document.activeElement !== $('recPhrase')) $('recPhrase').value = rec.name;
+    if (document.activeElement !== $('recTargetIn')) $('recTargetIn').value = rec.target;
+    const key = JSON.stringify(rec.files.map((f) => [f.name, f.heard]));
+    if (key === recRendered) return;
+    recRendered = key;
+    const box = $('recList'); box.replaceChildren();
+    [...rec.files].reverse().forEach((f, i) => {
+      const row = document.createElement('div'); row.className = 'rec-item';
+      const play = document.createElement('button'); play.className = 'play'; play.type = 'button'; play.textContent = '▶'; play.title = 'Play';
+      play.addEventListener('click', () => { recAudio?.pause(); recAudio = new Audio(`api/wakeword/files/${encodeURIComponent(f.name)}`); recAudio.play(); });
+      const label = document.createElement('span');
+      label.textContent = `#${rec.files.length - i} · ${f.seconds.toFixed(1)} s${f.heard ? ` · “${f.heard}”` : ''} · ${new Date(f.time * 1000).toLocaleTimeString()}`;
+      label.title = f.heard ? `Speech to text heard: ${f.heard}` : f.name;
+      const del = document.createElement('button'); del.className = 'play'; del.type = 'button'; del.textContent = '✕'; del.title = 'Delete';
+      del.addEventListener('click', async () => { await fetch(`api/wakeword/files/${encodeURIComponent(f.name)}`, { method: 'DELETE' }); refreshRec(); });
+      row.append(play, label, del); box.append(row);
+    });
+  }
+  $('recEnabled').addEventListener('change', async () => {
+    await fetch('api/wakeword', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rec_enabled: $('recEnabled').checked }) });
+    refreshRec();
+  });
+  $('recSave').addEventListener('click', async () => {
+    await fetch('api/wakeword', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rec_phrase: $('recPhrase').value, rec_target: Number($('recTargetIn').value) }) });
+    recRendered = ''; refreshRec();
+  });
+  $('recDeleteAll').addEventListener('click', async () => {
+    if (!rec?.count || !confirm(`Delete all ${rec.count} clips named “${rec.name}”?`)) return;
+    await fetch('api/wakeword', { method: 'DELETE' }); recRendered = ''; refreshRec();
+  });
+  setInterval(refreshRec, 2000);
+  refreshRec();
+
+  let startView = 'chat';
+  try { startView = localStorage.getItem('potato-view') || 'chat'; } catch {}
+  showView(startView);
+  refreshVoice();
 
   refreshStatus().then(refreshTelemetry);
   setInterval(refreshStatus, 2000);
