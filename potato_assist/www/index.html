@@ -122,6 +122,7 @@
   .msg.assistant .bubble { background: var(--assistant-bg); }
   .bubble.error { border-color: var(--metric-critical); color: var(--metric-critical); }
   .meta { font-size: 12px; color: var(--text-muted); padding: 0 6px; }
+  .thoughts { font-size: 13px; color: var(--text-muted); padding: 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .composer { background: var(--composer-bg); border: 1px solid var(--border); border-radius: 20px; padding: 12px; box-shadow: var(--shadow);
     display: flex; flex-direction: column; gap: 10px; }
   textarea { width: 100%; resize: vertical; border: none; outline: none; background: transparent; color: var(--text); font: inherit;
@@ -635,11 +636,14 @@
     }
     const meta = document.createElement('div');
     meta.className = 'meta';
-    stack.append(bubble, meta);
+    const thoughts = document.createElement('div');
+    thoughts.className = 'thoughts';
+    thoughts.hidden = true;
+    stack.append(thoughts, bubble, meta);
     row.append(stack);
     $('messages').append(row);
     $('messages').scrollTop = $('messages').scrollHeight;
-    return { bubble, meta };
+    return { bubble, meta, thoughts };
   }
 
   function formatStats(timings, finish, ttftMs, tokens, totalMs) {
@@ -691,10 +695,10 @@
     const image = attached;
     clearAttachment();
     history.push({ role: 'user', content: image
-      ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: image } }]
+      ? [{ type: 'image_url', image_url: { url: image } }, { type: 'text', text }]  // picture first, see ollama_api.py
       : text });
     addMessage('user', text, image);
-    const { bubble, meta } = addMessage('assistant', '');
+    const { bubble, meta, thoughts } = addMessage('assistant', '');
     $('send').disabled = true;
     $('stop').hidden = false;
     $('chip').hidden = false;
@@ -730,8 +734,10 @@
           if (data === '[DONE]') continue;
           const event = JSON.parse(data);
           const choice = event.choices?.[0];
-          const delta = choice?.delta?.content ?? choice?.delta?.reasoning_content ?? '';
-          if (delta) {
+          const thought = choice?.delta?.reasoning_content ?? '';
+          if (thought) { thoughts.hidden = false; thoughts.textContent += thought; }  // shown, but not sent back
+          const delta = choice?.delta?.content ?? '';
+          if (delta || thought) {
             if (ttft === null) { ttft = performance.now() - started; waitText = null; $('chipText').textContent = 'Generating…'; }
             tokens += 1;
             reply += delta;

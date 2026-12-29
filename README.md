@@ -8,10 +8,11 @@ a cloud service or a GPU. From [Potato OS](https://github.com/potato-os/core).
 
 ## What you get
 
-- **[lfm3-1.7b-home-assistant](https://huggingface.co/Slomin/lfm3-1.7b-home-assistant)**, a 1 GB model fine-tuned
-  for Home Assistant tool calls, as the default. It scores 92.5 % on the
-  [Home LLM Leaderboard](https://github.com/allenporter/home-assistant-datasets/tree/main/reports) datasets, against
-  67.8 % for its base model.
+- **[lfm3-1.7b-home-assistant-ternary](https://huggingface.co/Slomin/lfm3-1.7b-home-assistant-ternary)**, a ternary
+  0.5 GB model trained for Home Assistant tool calls, as the default. It scores 93.3 % on the
+  [Home LLM Leaderboard](https://github.com/allenporter/home-assistant-datasets/tree/main/reports) datasets, the
+  same as the 1 GB [lfm3-1.7b-home-assistant](https://huggingface.co/Slomin/lfm3-1.7b-home-assistant) it follows, which is
+  included too.
 - About **6 seconds** per Assist request on a Pi 5, with Home Assistant's prompt cached between requests.
 - An **Ollama-compatible API** for Home Assistant's Ollama integration, an OpenAI-compatible `/v1`, and a chat UI
   with image input in the Home Assistant sidebar.

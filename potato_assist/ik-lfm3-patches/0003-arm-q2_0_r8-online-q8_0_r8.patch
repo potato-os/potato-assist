@@ -1,0 +1,76 @@
+arm: convert Q2_0_R8 to Q8_0_R8 on the fly for 32 or more rows, as MXFP4_R8 already does.
+Without it the 2-bit weights are unpacked again for every 8 tokens of a prompt batch.
+
+diff --git a/ggml/src/iqk/iqk_gemm_legacy_quants.cpp b/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
+index 82b82ae..a703559 100644
+--- a/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
++++ b/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
+@@ -5774,6 +5774,40 @@ void iqk_convert_mxfp4_r8_q80_r8(int n, const void * vx, size_t bx, void * vy, i
+         y += nb;
+     }
+ }
++// Each 64-weight block becomes two 32-weight q8_0_r8 blocks with the same scales. Q2_0_R8_Dequantizer feeds
++// interleaved_dotq, which alternates between the two halves of the activations; mul_mat_q8_0_r8_q8_0 wants the first half
++// complete before the second, hence the order of the stores.
++void iqk_convert_q2_0_r8_q80_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
++    const int nb = n/QK2_0;
++    block_q8_0_r8 * y = (block_q8_0_r8 *)vy;
++    const auto m3  = vdupq_n_u8(0x03);
++    const auto one = vdupq_n_s8(1);
++    auto unpack = [&] (uint8x16_t bits) { return vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bits, m3)), one); };
++    for (int ix = 0; ix < nrc_x; ix += 8) {
++        auto x = (const block_q2_0_r8 *)((const char *)vx + ix*bx);
++        for (int i = 0; i < nb; ++i) {
++            for (int p = 0; p < 2; ++p) {
++                auto & dst = y[2*i+p];
++                std::memcpy(dst.d, x[i].d, sizeof(dst.d));
++                const uint8_t * qs = x[i].qs + 64*p;
++                for (int j = 0; j < 2; ++j) {
++                    auto lo = vld1q_u8(qs + 16*j);
++                    auto hi = vld1q_u8(qs + 16*j + 32);
++                    vst1q_s8(dst.qs + 16*(0+j),       unpack(lo));
++                    vst1q_s8(dst.qs + 16*(2+j),       unpack(vshrq_n_u8(lo, 2)));
++                    vst1q_s8(dst.qs + 16*(4+j),       unpack(vshrq_n_u8(lo, 4)));
++                    vst1q_s8(dst.qs + 16*(6+j),       unpack(vshrq_n_u8(lo, 6)));
++                    vst1q_s8(dst.qs + 16*(0+j) + 128, unpack(hi));
++                    vst1q_s8(dst.qs + 16*(2+j) + 128, unpack(vshrq_n_u8(hi, 2)));
++                    vst1q_s8(dst.qs + 16*(4+j) + 128, unpack(vshrq_n_u8(hi, 4)));
++                    vst1q_s8(dst.qs + 16*(6+j) + 128, unpack(vshrq_n_u8(hi, 6)));
++                }
++            }
++        }
++        y += 2*nb;
++    }
++}
++
+ 
+ }
+ 
+@@ -5787,6 +5821,7 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
+         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, DeqIQ4NL>(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, DeqMXFP4>(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_MXFP4_R8: iqk_convert_mxfp4_r8_q80_r8(n, vx, bx, vy, nrc_x); break;
++        case GGML_TYPE_Q2_0_R8: iqk_convert_q2_0_r8_q80_r8(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_r8(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_Q8_0  : iqk_convert_qX_q80_r8<block_q8_0, DeqQ80>(n, vx, bx, vy, nrc_x); break;
+         default: return false;
+diff --git a/ggml/src/iqk/iqk_mul_mat.cpp b/ggml/src/iqk/iqk_mul_mat.cpp
+index 29184d1..368bb10 100644
+--- a/ggml/src/iqk/iqk_mul_mat.cpp
++++ b/ggml/src/iqk/iqk_mul_mat.cpp
+@@ -392,6 +392,7 @@ struct MulMat {
+             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_MXFP4_R8: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
++            case GGML_TYPE_Q2_0_R8: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_NVFP4_KS: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_IQ2_KT : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+@@ -612,6 +613,7 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
+         case GGML_TYPE_NVFP4_KS:
+         case GGML_TYPE_Q4_0_R8:
+         case GGML_TYPE_MXFP4_R8:
++        case GGML_TYPE_Q2_0_R8:
+         case GGML_TYPE_Q5_0_R4:
+         case GGML_TYPE_Q6_0_R4:
+         case GGML_TYPE_Q8_0_R8:

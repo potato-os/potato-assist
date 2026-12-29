@@ -1,5 +1,5 @@
 name: Potato Assist
-version: "0.2.0"
+version: "0.5.6"
 slug: potato_assist
 description: A local LLM and voice for Home Assistant's Assist, running on your Raspberry Pi 5. From Potato OS.
 url: https://github.com/potato-os/potato-assist
@@ -35,6 +35,6 @@ devices:
   - /dev/vcio
   - /dev/vcio_gencmd
 options:
-  default_model: lfm3-1.7b-home-assistant
+  default_model: lfm3-1.7b-home-assistant-ternary
 schema:
-  default_model: list(lfm3-1.7b-home-assistant|lfm3-vl-2b|bonsai-2-2b|millie-1.1)
+  default_model: list(lfm3-1.7b-home-assistant-ternary|lfm3-1.7b-home-assistant|inkling-2-mini-potato-ternary|lfm3-vl-2b|bonsai-2-2b|millie-1.1)

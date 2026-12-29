@@ -1,0 +1,19 @@
+lfm3: apply the prism.hadamard rotations.
+main 4502d8e loads them for any model but only applies them for qwen35/qwen4exp, so a folded LFM3 ran without
+them and wrote garbage. The LFM3 graph already sends every folded weight through llm_build_lora_mm.
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 238fb5d..348f566 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3589,8 +3589,8 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
+ }
+ 
+ const llama_hadamard_transform * llama_model::hadamard_rotation(const struct ggml_tensor * t) const {
+-    // qwen4exp (Gyro) uses the same prism.hadamard kvs as qwen35 (Prism)
+-    if (!t || (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP)) {
++    // qwen4exp (Gyro) and folded lfm3 (e.g. LFM3-1.7B-Potato-Ternary) use the same prism.hadamard kvs as qwen35 (Prism)
++    if (!t || (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_LFM3)) {
+         return nullptr;
+     }
+     const auto it = hadamard_map.find(t->name);
