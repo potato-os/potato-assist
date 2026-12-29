@@ -8,17 +8,18 @@ Face.
 ## Requirements
 
 - Raspberry Pi 5 running Home Assistant OS. The engines are built for the Pi 5's CPU (Cortex-A76), not for a Pi 4.
-- Tested on the 8 GB Pi 5. The 2B models use about 2.5 GB of RAM.
-- About 1.3 GB of free disk for the default model. Millie 1.1 needs 8.5 GB and an NVMe drive.
+- Tested on the 8 GB Pi 5. The default model uses about 1 GB of RAM, the other 2B models about 2.5 GB.
+- About 0.7 GB of free disk for the default model. Millie 1.1 needs 8.5 GB and an NVMe drive, Inkling 2 Mini 14 GB
+  for its first start (7 GB afterwards) and an NVMe drive.
 
 ## Setup
 
-1. Install and start the app. On first start it downloads the default model (about 1.3 GB). Open the app's web UI
+1. Install and start the app. On first start it downloads the default model (about 0.7 GB). Open the app's web UI
    to follow the download and to chat with the model.
 2. Copy the app's **Hostname** from its Info page (it looks like `xxxxxxxx-potato-assist`).
 3. In Home Assistant, go to **Settings → Devices & services → Add integration → Ollama** and enter
    `http://<hostname>:8080` as the URL.
-4. Add a conversation agent, pick the model `lfm3-1.7b-home-assistant`, and turn on **Assist** control.
+4. Add a conversation agent, pick the model `lfm3-1.7b-home-assistant-ternary`, and turn on **Assist** control.
 5. In **Settings → Voice assistants**, select the agent for your assistant. Keep **Prefer handling commands locally**
    on: Home Assistant then handles simple commands instantly, and the model answers everything else.
 
@@ -26,8 +27,10 @@ Face.
 
 | Model | Size | Notes |
 |---|---|---|
-| `lfm3-1.7b-home-assistant` (default) | 1.05 GB + 0.2 GB vision | Fine-tuned for Home Assistant. About 6 s per Assist request. |
+| `lfm3-1.7b-home-assistant-ternary` (default) | 0.5 GB + 0.2 GB vision | Ternary, trained for Home Assistant. About 1 GB of RAM instead of 2.6 GB, writes twice as fast. The versions before are there as `...-v0.2` and `...-v0.1`. |
+| `lfm3-1.7b-home-assistant` | 1.05 GB + 0.2 GB vision | Trained for Home Assistant, the default before 0.5.0. Better at pictures with text and at documents. |
 | `lfm3-vl-2b` | 1.05 GB + 0.2 GB vision | Liquid AI's base model, general purpose. |
+| `inkling-2-mini-potato-ternary` | 6.6 GB + 0.2 GB vision | 26B mixture of experts that stays on the SSD. Reads about 20 and writes about 3.7 to 4.7 tokens/s. |
 | `bonsai-2-2b` | 0.55 GB + 0.36 GB vision | Ternary 2B, fastest at writing long answers. |
 | `millie-1.1` | 8.3 GB + 0.3 GB vision | 35B mixture of experts that streams from disk. Slow (about 4.6 tokens/s), but knows the most. |
 
@@ -63,6 +66,13 @@ model. Changing those restarts the voice, which takes a few seconds.
 **Your own voices.** Phonon voices are small `.safetensors` files (about 250 KB). Put one in
 `/share/potato-assist/voices` as `<name>.safetensors` and it appears in the Voice tab as `<name>`, marked as yours
 (press **Load** if the app was already running). Make or use a voice only with the speaker's consent.
+
+**tiny-voca.** The gallery also has the two voices of [tiny-voca](https://huggingface.co/n4ze3m/tiny-voca), a
+separate 4.5M-parameter English model: **tiny-voca F2** (female) and **tiny-voca M2** (male), both American, with no
+voice cloning. Choosing one downloads the model once (about 27 MB, from a pinned revision, each file checked against
+its SHA-256) into `/share/potato-assist/tiny-voca`. It runs inside the app with ONNX Runtime and the dizione
+phonemizer. Measured on a Pi 5 with one thread: about 0.06 s of work per second of speech, first audio after about
+0.05 s. The speaking rate and thread count apply to it too; the weight format is Phonon's only.
 
 ## Recording wake-word clips by voice
 
@@ -102,6 +112,8 @@ available to your whole LAN **without a password**; opening 10200 does the same 
 ## Licenses
 
 The app is Apache-2.0. The engines are llama.cpp, ik_llama.cpp and millie-runtime (all MIT). The voice server is
-Gradium's `ptts-openai-server` (Apache-2.0 or MIT) and Phonon 31m is Apache-2.0. Each model has its own
+Gradium's `ptts-openai-server` (Apache-2.0 or MIT) and Phonon 31m is Apache-2.0. tiny-voca and its phonemizer,
+dizione, are Apache-2.0; dizione's dictionary data comes from the CMU Pronouncing Dictionary (its license is
+downloaded with the model, in `phonemizer/`). Each model has its own
 license on its Hugging Face page; the LFM3 models use the LFM Open License v1.0, which limits commercial use to
 companies with under US$10 million annual revenue.

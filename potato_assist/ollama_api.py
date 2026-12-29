@@ -7,6 +7,8 @@ answered for other Ollama clients. Chat is translated to llama-server's OpenAI-s
 
 import asyncio
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import time
@@ -16,16 +18,20 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+import call_checks
 import grouped_context
+import spoken_times
 from json_schema_to_grammar import SchemaConverter
 
 OLLAMA_VERSION = "0.12.6"
 NDJSON = "application/x-ndjson"
 HA_API = "http://supervisor/core/api"  # reachable with the app's SUPERVISOR_TOKEN (homeassistant_api: true)
-SEEDABLE_ENGINES = ("ik", "millie", "llama")  # all serve hybrid models that resume prompts from checkpoints
+SEEDABLE_ENGINES = ("ik", "iklfm3", "millie", "llama")  # all serve hybrid models that resume prompts from checkpoints
 # Mainline llama.cpp checkpoints the start of the last user message itself, so a request needs no seeding; a
 # separate seed would re-read from an earlier checkpoint and invalidate that one. It is only warmed on load.
 NATIVE_CHECKPOINT_ENGINES = ("llama",)
+# LFM3 can repeat the same tool call until HA's limit; on its engines a loop is ended by asking for the answer.
+LOOP_GUARD_ENGINES = ("llama", "iklfm3")
 
 
 def now_iso():
@@ -58,8 +64,9 @@ def to_openai_messages(messages, grouped=False):
         role = m.get("role")
         content = m.get("content") or ""
         if role == "user" and m.get("images"):
-            parts = [{"type": "text", "text": content}] if content else []
-            parts += [{"type": "image_url", "image_url": {"url": image_url(img)}} for img in m["images"]]
+            # Pictures before the question: the ternary LFM3 reads the wrong line of a page when the question comes first.
+            parts = [{"type": "image_url", "image_url": {"url": image_url(img)}} for img in m["images"]]
+            parts += [{"type": "text", "text": content}] if content else []
             out.append({"role": "user", "content": parts})
         elif role == "assistant" and m.get("tool_calls"):
             calls = []
@@ -195,8 +202,8 @@ def schema_grammar(schema):
 
 
 def unfiltered_live_context(tool):
-    """Offer GetLiveContext without its filter parameters. The guard drops filters anyway (see
-    guard_tool_call), and writing them cost the 2B ~40 extra tokens (~5 s) per state question."""
+    """Offer GetLiveContext without its filter parameters. The checks drop filters anyway (see
+    call_checks), and writing them cost the 2B ~40 extra tokens (~5 s) per state question."""
     fn = tool.get("function") or {}
     if not fn.get("name", "").endswith("GetLiveContext"):
         return tool
@@ -238,6 +245,10 @@ def to_openai_request(body, grouped=False):
            "chat_template_kwargs": {"enable_thinking": bool(body.get("think"))}}
     if body.get("tools"):
         req["tools"] = [unfiltered_live_context(t) for t in body["tools"]]
+        if any((t.get("function") or {}).get("name", "").endswith(call_checks.SCHEDULE_TOOL) for t in body["tools"]):
+            for m in req["messages"]:  # the whole history, so that it reads the same in every request of a conversation
+                if m["role"] == "user" and isinstance(m["content"], str):
+                    m["content"] = spoken_times.plain_times(m["content"])
     for ollama_key, openai_key in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                                    ("seed", "seed"), ("stop", "stop"), ("num_predict", "max_tokens"),
                                    ("repeat_penalty", "repeat_penalty"), ("presence_penalty", "presence_penalty")):
@@ -296,18 +307,6 @@ class ThinkSplitter:
         return "", rest.lstrip() if self.mode == "start" else rest
 
 
-def guard_tool_call(name, args):
-    """Correct tool calls small models get wrong, before Home Assistant runs them.
-
-    GetLiveContext: small models put device names into `domain`/`area`/`name` filters and then get nothing
-    back. Unfiltered, HA returns every exposed entity with its state; with a few dozen entities that is cheap
-    and always contains the answer, so filters are dropped.
-    """
-    if name.endswith("GetLiveContext") and args:
-        return {}, f"dropped filters {json.dumps(args)}"
-    return args, None
-
-
 def chunk(model, message, done=False, **extra):
     return {"model": model, "created_at": now_iso(), "message": {"role": "assistant", **message}, "done": done, **extra}
 
@@ -317,7 +316,7 @@ def ollama_error(message, status=500):
 
 
 class OllamaAPI:
-    def __init__(self, app, models, engine, model_file, mmproj_file, clean_params, settings_params):
+    def __init__(self, app, models, engine, model_file, mmproj_file, clean_params, settings_params, without_thinking):
         self.app = app
         self.models = models
         self.engine = engine
@@ -325,6 +324,7 @@ class OllamaAPI:
         self.mmproj_file = mmproj_file
         self.clean_params = clean_params
         self.settings_params = settings_params  # callable: model_id -> saved params
+        self.without_thinking = without_thinking  # callable: (model_id, request) -> request
         self._switch = asyncio.Lock()
         self._pinned = None  # (model, load time, prefix) the millie engine holds a pinned checkpoint for
         self._seeding = asyncio.Lock()  # a warm-up and HA's first request must not seed the same prefix twice
@@ -349,7 +349,7 @@ class OllamaAPI:
 
     def downloaded(self, model_id):
         _, files = self.files_for(model_id)
-        return all((self.engine.model_dir / f[1]).exists() for f in files)
+        return all(self.engine.has_file(f[1]) for f in files)
 
     def details(self, model_id):
         m = self.models[model_id]
@@ -460,6 +460,35 @@ class OllamaAPI:
         return (self.models[self.engine.model]["engine"] in SEEDABLE_ENGINES and req.get("tools")
                 and roles[-1:] == ["user"] and not {"assistant", "tool"} & set(roles))
 
+    def state_file(self):
+        """Where the loaded model's HA prefix state is kept, for models that read too slowly to read it again."""
+        m = self.models[self.engine.model]
+        return self.engine.state_dir / f"{self.engine.model}.state" if m.get("ssd_state") else None
+
+    async def slot(self, action, path):
+        """Save the engine's state to the SSD or load it back, without its checkpoints: they repeat the attention window
+        (110 MB each) and nothing goes back behind the end of the prefix. An empty list, not a missing file: that makes
+        the engine forget the checkpoints of the previous question."""
+        checkpoints = path.with_name(path.name + ".checkpoints")
+        if action == "restore":
+            self.empty_checkpoints(checkpoints)
+        async with self.app["client"].post(f"{self.engine.url}/slots/0?action={action}", json={"filename": path.name}) as r:
+            done = r.status == 200
+        if action == "save" and done:
+            self.empty_checkpoints(checkpoints)
+        with contextlib.suppress(OSError), open(path, "rb") as f:  # its pages took the place of the model's in the page cache
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        return done
+
+    @staticmethod
+    def empty_checkpoints(path):
+        """Keep the file's first 8 bytes (format and version) and set the number of checkpoints, 8 more, to 0."""
+        with contextlib.suppress(OSError):
+            if path.stat().st_size > 16:
+                with open(path, "rb") as f:
+                    head = f.read(8)
+                path.write_bytes(head + bytes(8))
+
     async def seed_prefix(self, template_req):
         """Process the rendered prompt up to the last user turn, so its end is checkpointed."""
         async with self._seeding:
@@ -478,9 +507,18 @@ class OllamaAPI:
             if r.status != 200:
                 return None
             prompt = (await r.json())["prompt"]
-        cut = prompt.rfind("<|im_start|>user")
+        cut = prompt.rfind(self.models[self.engine.model].get("user_turn", "<|im_start|>user"))
         if cut <= 0:
             return None
+        state, started = self.state_file(), time.monotonic()
+        if state:
+            # A state fits only the same text, model file, engine and cache settings.
+            about = [prompt[:cut], self.models[self.engine.model]["file"], self.engine.params.get("kv_type"),
+                     self.engine.params.get("ctx_size"), self.engine.server_id(),
+                     self.models[self.engine.model].get("args")]
+            state_key, key_file = hashlib.sha256(json.dumps(about).encode()).hexdigest(), state.with_suffix(".key")
+            if key_file.exists() and key_file.read_text() == state_key and await self.slot("restore", state):
+                return "restored from the SSD", round(time.monotonic() - started, 2)
         body = {"prompt": prompt[:cut], "n_predict": 1, "cache_prompt": True, "temperature": 0}
         key = None
         if self.models[self.engine.model]["engine"] == "millie":
@@ -494,6 +532,10 @@ class OllamaAPI:
         started = time.monotonic()
         async with session.post(f"{url}/completion", json=body) as r:
             timings = (await r.json()).get("timings", {}) if r.status == 200 else {}
+        if state and timings:
+            key_file.unlink(missing_ok=True)  # never a key without its state
+            if await self.slot("save", state):
+                key_file.write_text(state_key)
         if key and timings:
             self._pinned = key
         return timings.get("prompt_n"), round(time.monotonic() - started, 2)
@@ -515,6 +557,9 @@ class OllamaAPI:
         try:
             path = self.prefix_file(self.engine.model)
             if self.models[self.engine.model]["engine"] not in SEEDABLE_ENGINES or not path.exists():
+                return
+            # Reading it takes such a model minutes, so only when Home Assistant has asked this model before.
+            if self.state_file() and not self.state_file().exists():
                 return
             with self.engine.busy_with("Preparing the Home Assistant prompt"):
                 result = await self.seed_prefix(json.loads(path.read_text()))
@@ -566,12 +611,13 @@ class OllamaAPI:
         session = self.app["client"]
         await self.check_unavailable(session, body.get("messages") or [])
         req = to_openai_request(body, self.grouped(model_id))
-        if self.models[model_id]["engine"] in NATIVE_CHECKPOINT_ENGINES and req.get("tools") \
+        if self.models[model_id]["engine"] in LOOP_GUARD_ENGINES and req.get("tools") \
                 and tool_loop(req["messages"]):
             # Appended after everything already cached, so forcing the answer costs only the new note's tokens.
             req["tool_choice"] = "none"
             req["messages"].append({"role": "user", "content": FORCE_ANSWER})
             self.engine.logs.append("[ollama] tool loop: asked for an answer without tools")
+        self.without_thinking(model_id, req)
         started = time.monotonic_ns()
         if self.seedable(req):
             try:
@@ -652,16 +698,24 @@ class OllamaAPI:
             content_all.append(a)
             await emit(chunk(name, {"content": a}))
 
-        tool_calls = []
+        tool_calls, instead, blocked = [], None, False
         for _, call in sorted(calls.items()):
             try:
                 args = json.loads(call["arguments"]) if call["arguments"] else {}
             except ValueError:
                 args = {"raw": call["arguments"]}
-            args, note = guard_tool_call(call["name"], args)
+            tool, args, note, answer = call_checks.check_call(call["name"], args, body.get("messages") or [], body.get("tools") or [])
             if note:
                 self.engine.logs.append(f"[ollama] guard {call['name']}: {note}")
-            tool_calls.append({"function": {"name": call["name"], "arguments": args}})
+            if args is None:
+                instead, blocked = answer, True
+            instead = instead or answer
+            tool_calls.append({"function": {"name": tool, "arguments": args}})
+        if blocked or instead and len(tool_calls) == 1:  # else all are sent: Home Assistant refuses the bad one itself
+            tool_calls = []
+            text = (" " if content_all else "") + instead
+            content_all.append(text)
+            await emit(chunk(name, {"content": text}))
         if tool_calls:
             self.engine.logs.append(f"[ollama] tool calls: {json.dumps(tool_calls)}")
             await emit(chunk(name, {"content": "", "tool_calls": tool_calls}))

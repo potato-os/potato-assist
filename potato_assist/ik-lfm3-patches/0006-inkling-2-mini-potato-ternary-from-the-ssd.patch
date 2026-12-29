@@ -1,0 +1,1756 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index fe81b1d..20a3877 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -2921,14 +2921,20 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
+         "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|end_message|>",
+     };
+ 
++    // At thinking level 0 the model still thinks before it answers. With thinking off, a turn without tools starts in the answer.
++    if (!inputs.enable_thinking && inputs.add_generation_prompt && !has_tools && !has_response_format) {
++        data.generation_prompt = "<|message_model|><|content_text|>";
++        data.prompt += data.generation_prompt;
++    }
++
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+-        auto header = p.literal("<|message_model|>");
+-        auto sender = p.optional(p.chars("[^<]"));
++        // usually once; the model sometimes starts again before the content type
++        auto header = p.one_or_more(p.literal("<|message_model|>") + p.optional(p.chars("[^<]")));
+         auto body   = p.until("<|end_message|>");
+         auto end    = p.literal("<|end_message|>");
+ 
+-        auto thinking_open = header + sender + p.literal("<|content_thinking|>");
+-        auto text_open     = header + sender + p.literal("<|content_text|>");
++        auto thinking_open = header + p.literal("<|content_thinking|>");
++        auto text_open     = header + p.literal("<|content_text|>");
+         auto thinking = p.rule("thinking", extract_reasoning ? thinking_open + p.reasoning(body) + end : p.atomic(p.content(thinking_open)) + p.content(body + end));
+         auto text     = p.rule("text", text_open + p.content(body) + end);
+ 
+@@ -2937,7 +2943,7 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
+         }
+ 
+         if (!has_tools) {
+-            auto unsolicited = p.rule("unsolicited", p.atomic(header + sender + p.literal("<|content_invoke_tool_json|>") + body + end));
++            auto unsolicited = p.rule("unsolicited", p.atomic(header + p.literal("<|content_invoke_tool_json|>") + body + end));
+             return p.zero_or_more(thinking | text | unsolicited);
+         }
+         auto messages = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? p.optional(thinking) : p.zero_or_more(thinking | text);
+@@ -2961,9 +2967,10 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
+                 params["properties"] = props;
+             }
+             auto args = p.tool_args(p.schema(p.json_object(), "tool-" + name + "-schema", params));
++            // The name in the JSON decides: the one in the header can be another one, e.g. "ipython".
+             tool_choice |= p.rule("tool-fn-" + name, p.tool(
+-                p.tool_open(header + p.tool_name(p.literal(name)) + p.literal("<|content_invoke_tool_json|>")) +
+-                p.literal("{") + p.space() + p.json_member("name", p.literal(json(name).dump())) + p.space() + p.literal(",") +
++                p.tool_open(header + p.literal("<|content_invoke_tool_json|>") + p.literal("{") + p.space() +
++                            p.json_member("name", p.literal("\"") + p.tool_name(p.literal(name)) + p.literal("\"")) + p.space() + p.literal(",")) +
+                 p.space() + p.json_member("args", args) + p.space() + p.literal("}") + end));
+         });
+ 
+@@ -2981,12 +2988,8 @@ static common_chat_params common_chat_params_init_inkling2(const common_chat_tem
+         });
+     }
+     if (has_tools) {
+-        std::string names;
+-        foreach_function(inputs.tools, [&](const json & tool) {
+-            names += (names.empty() ? "" : "|") + regex_escape(tool.at("function").at("name").get<std::string>());
+-        });
+         data.grammar_triggers = {
+-            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|message_model\\|>(?:" + names + ")<\\|content_invoke_tool_json\\|>" },
++            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|message_model\\|>[^<]*<\\|content_invoke_tool_json\\|>" },
+         };
+     }
+ 
+@@ -3376,7 +3379,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+     }
+ 
+     if (auto result = common_chat_try_specialized_template(tmpl, src, params)) {
+-        result->generation_prompt = params.generation_prompt;
++        if (result->generation_prompt.empty()) {
++            result->generation_prompt = params.generation_prompt;
++        }
+         return *result;
+     }
+ 
+diff --git a/examples/server/server.cpp b/examples/server/server.cpp
+index caeec5b..0b23a6a 100644
+--- a/examples/server/server.cpp
++++ b/examples/server/server.cpp
+@@ -673,6 +673,10 @@ int main(int argc, char ** argv) {
+     } else {
+         try {
+             ctx_server.init();
++            if (const char * heat = getenv("LLAMA_WARM_EXPERTS")) { // JSON file with the use of the experts
++                const char * reserve = getenv("LLAMA_WARM_RESERVE_MB");
++                llama_warm_experts(ctx_server.model, heat, (size_t)(reserve ? atoi(reserve) : 800) << 20);
++            }
+         } catch (const std::exception & e) {
+             LOG_ERROR("server init failed", {{"error", e.what()}});
+             state.store(SERVER_STATE_ERROR);
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index b9f66af..c581840 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -511,6 +511,7 @@ extern "C" {
+         GGML_TYPE_IQ5_KS_R4  = 352,
+         GGML_TYPE_MXFP4_R8   = 353,
+         GGML_TYPE_Q2_0_R8    = 354, // 8-row repacked Q2_0
++        GGML_TYPE_Q5_K_T8    = 394, // Q5_K_R4 unpacked in tiles of 8 rows, only for multiplications with many columns on ARM
+         GGML_TYPE_Q8_K128_R16 = 395,
+         GGML_TYPE_Q8_0_R16   = 396,
+         GGML_TYPE_Q8_K_R16   = 397,
+diff --git a/ggml/src/ggml-moe-prefetch.cpp b/ggml/src/ggml-moe-prefetch.cpp
+index 52075f6..33bc073 100644
+--- a/ggml/src/ggml-moe-prefetch.cpp
++++ b/ggml/src/ggml-moe-prefetch.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <cstdio>
+ #include <deque>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -435,6 +436,106 @@ void ggml_moe_prefetch_wait(const struct ggml_tensor * w) {
+     });
+ }
+ 
++namespace {
++
++struct moe_layer {
++    const char *          down = nullptr; // data of the down tensor, graph tensors do not live long enough
++    size_t                down_stride = 0;
++    std::vector<uint64_t> rows, batches;
++};
++
++struct moe_heat {
++    std::map<int, moe_layer> layers;
++    const char *             file = getenv("GGML_MOE_HEAT");
++    ~moe_heat() {
++        FILE * f = file ? fopen(file, "w") : nullptr;
++        if (!f) return;
++        const char * sep = "{";
++        for (auto & l : layers) for (int kind = 0; kind < 2; ++kind) {
++            fprintf(f, "%s\"%sblk.%d\": [", sep, kind ? "batches." : "", l.first);
++            auto & v = kind ? l.second.batches : l.second.rows;
++            for (size_t i = 0; i < v.size(); ++i) fprintf(f, "%s%llu", i ? ", " : "", (unsigned long long)v[i]);
++            fprintf(f, "]");
++            sep = ",\n";
++        }
++        fprintf(f, "}\n");
++        fclose(f);
++    }
++};
++
++static moe_heat & heat() {
++    static moe_heat h;
++    return h;
++}
++
++// false when some page of the range is not in the page cache
++static bool resident(const char * p, size_t len) {
++    static const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
++    const uintptr_t a = (uintptr_t)p & ~(page - 1);
++    static thread_local std::vector<unsigned char> vec;
++    const size_t n = ((uintptr_t)p + len - a + page - 1)/page;
++    if (vec.size() < n) vec.resize(n);
++    if (mincore((void *)a, n*page, vec.data()) != 0) return true;
++    for (size_t i = 0; i < n; ++i) if (!(vec[i] & 1)) return false;
++    return true;
++}
++
++} // namespace
++
++int ggml_moe_plan(const struct ggml_tensor * node, const int64_t * row_counts, int n_as, int32_t * order, bool prefetch) {
++    const ggml_tensor * w0; const ggml_tensor * w1; const ggml_tensor * ids;
++    node_weights_and_ids(node, w0, w1, ids);
++    int n = 0, il = -1;
++    for (int a = 0; a < n_as; ++a) if (row_counts[a] > 0) order[n++] = a;
++    if (!w0 || sscanf(w0->name, "blk.%d.", &il) != 1) return n;
++    auto & l = heat().layers[il];
++    if (node->op == GGML_OP_MUL_MAT_ID) {
++        l.down = (const char *)w0->data;
++        l.down_stride = w0->nb[2];
++    } else {
++        if (l.rows.empty()) { l.rows.resize(n_as); l.batches.resize(n_as); }
++        for (int i = 0; i < n; ++i) { l.rows[order[i]] += row_counts[order[i]]; l.batches[order[i]]++; }
++    }
++    if (!prefetch || w1) return n;
++
++    std::vector<int32_t> cold;
++    int hot = 0;
++    for (int i = 0; i < n; ++i) {
++        if (resident((const char *)w0->data + order[i]*w0->nb[2], w0->nb[2])) order[hot++] = order[i];
++        else cold.push_back(order[i]);
++    }
++    std::copy(cold.begin(), cold.end(), order + hot);
++
++    std::vector<job> jobs;
++    auto want = [&] (const char * p, size_t len) {
++        for (size_t o = 0; o < len; o += GGML_MOE_PREFETCH_CHUNK) {
++            jobs.push_back({(uintptr_t)p + o, (uint32_t)std::min<size_t>(GGML_MOE_PREFETCH_CHUNK, len - o), nullptr});
++        }
++    };
++    for (int a : cold) want((const char *)w0->data + a*w0->nb[2], w0->nb[2]);
++    if (node->op != GGML_OP_MUL_MAT_ID && l.down) {
++        for (int i = 0; i < n; ++i) {
++            const char * p = l.down + order[i]*l.down_stride;
++            if (!resident(p, l.down_stride)) want(p, l.down_stride);
++        }
++    }
++    if (jobs.empty()) return n;
++    std::shared_ptr<prefetch_pool> pool;
++    {
++        std::lock_guard<std::mutex> plock(state().pool_mtx);
++        pool = state().pool;
++    }
++    if (!pool) {
++        const uintptr_t mask = (uintptr_t)sysconf(_SC_PAGESIZE) - 1;
++        for (auto & j : jobs) (void) madvise((void *)(j.addr & ~mask), j.len + (j.addr & mask), MADV_WILLNEED);
++        return n;
++    }
++    std::lock_guard<std::mutex> lock(pool->mtx);
++    pool->queue.insert(pool->queue.end(), std::make_move_iterator(jobs.begin()), std::make_move_iterator(jobs.end()));
++    pool->cv_work.notify_all();
++    return n;
++}
++
+ void ggml_moe_prefetch_kernel_hook(const struct ggml_tensor * node, int ith) {
+     if (ith != 0) return;
+     const ggml_tensor * w0; const ggml_tensor * w1; const ggml_tensor * ids;
+@@ -466,5 +567,10 @@ void ggml_moe_prefetch_tensor(const struct ggml_tensor *) {}
+ void ggml_moe_prefetch_wait(const struct ggml_tensor *) {}
+ void ggml_moe_prefetch_kernel_hook(const struct ggml_tensor *, int) {}
+ void ggml_moe_prefetch_cold(const struct ggml_tensor *) {}
++int ggml_moe_plan(const struct ggml_tensor *, const int64_t * row_counts, int n_as, int32_t * order, bool) {
++    int n = 0;
++    for (int a = 0; a < n_as; ++a) if (row_counts[a] > 0) order[n++] = a;
++    return n;
++}
+ 
+ #endif
+diff --git a/ggml/src/ggml-moe-prefetch.h b/ggml/src/ggml-moe-prefetch.h
+index 5e323d7..f60a7d5 100644
+--- a/ggml/src/ggml-moe-prefetch.h
++++ b/ggml/src/ggml-moe-prefetch.h
+@@ -47,6 +47,13 @@ void ggml_moe_prefetch_cold(const struct ggml_tensor * w);
+ // madvise(MADV_WILLNEED) when the engine is off.
+ void ggml_moe_prefetch_kernel_hook(const struct ggml_tensor * node, int ith);
+ 
++// Order in which the experts of a MoE node are computed: those already in RAM first, then the ones that still have to
++// come from storage, in the order in which they are read. With prefetch on, the missing ones are requested here, for
++// a gate/up node together with the same experts of the layer's down tensor. Unlike the epoch based calls above this
++// also works for layers that run several times per graph. Returns the number of experts with rows. Thread 0 only.
++// Environment: GGML_MOE_HEAT=file writes how often each expert was used (JSON, at exit).
++int ggml_moe_plan(const struct ggml_tensor * node, const int64_t * row_counts, int n_as, int32_t * order, bool prefetch);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 8f84c75..488ac40 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1113,6 +1113,15 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
+         .nrows                    = 1,
+         .row_meta_size            = 0,
+     },
++    [GGML_TYPE_Q5_K_T8] = {
++        .type_name                = "q5_k_t8",
++        .blck_size                = QK_K,
++        .type_size                = 324, // see block_q5_k_t8 in iqk_gemm_kquants.cpp
++        .is_quantized             = true,
++        .vec_dot_type             = GGML_TYPE_Q8_K32,
++        .nrows                    = 1,
++        .row_meta_size            = 0,
++    },
+     [GGML_TYPE_Q8_K128_R16] = {
+         .type_name                = "q8_k128_r16",
+         .blck_size                = 128,
+@@ -20107,6 +20116,11 @@ static void ggml_moe_up_act_chunk(
+ }
+ #endif
+ 
++// experts of the current MoE node in the order of computation, set by thread 0 before the barrier (ggml_moe_plan)
++#define GGML_MOE_MAX_EXPERTS 1024
++static int32_t g_moe_order[GGML_MOE_MAX_EXPERTS];
++static int     g_moe_n = 0;
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst,
+@@ -20156,11 +20170,6 @@ static void ggml_compute_forward_mul_mat_id(
+     const int n_ids = ids->ne[0]; // n_expert_used
+     const int n_as  = ne02;       // n_expert
+ 
+-    // kick off read-ahead of the selected experts before src1 quantization, so storage reads overlap that work
+-    if (params->shared->cplan && params->shared->cplan->moe_expert_prefetch) {
+-        ggml_moe_prefetch_kernel_hook(dst, ith);
+-    }
+-
+     GGML_ASSERT(ids->ne[1] == dst->ne[2]);
+ 
+     if (ggml_compute_forward_moe_clear_empty(ids, dst, n_as, ith, nth, true)) {
+@@ -20228,6 +20237,8 @@ static void ggml_compute_forward_mul_mat_id(
+                 matrix_row_counts[i02] += 1;
+             }
+         }
++        GGML_ASSERT(n_as <= GGML_MOE_MAX_EXPERTS);
++        g_moe_n = ggml_moe_plan(dst, matrix_row_counts, n_as, g_moe_order, params->shared->cplan && params->shared->cplan->moe_expert_prefetch);
+     }
+ 
+     // node-owned expert rows (see ggml_numa_owner_experts): this node's rows and its own chunk counter
+@@ -20277,10 +20288,9 @@ static void ggml_compute_forward_mul_mat_id(
+         while (chunk_id < total_chunks) {
+             // Map global chunk_id to (expert_index, local_chunk_index)
+             int acc = 0, cur_a = -1, local_chunk = 0;
+-            for (int a = 0; a < n_as; a++) {
+-                if (matrix_row_counts[a] == 0) continue;
++            for (int io = 0; io < g_moe_n; io++) {
+                 if (chunk_id < acc + chunks_per_expert) {
+-                    cur_a = a;
++                    cur_a = g_moe_order[io];
+                     local_chunk = chunk_id - acc;
+                     break;
+                 }
+@@ -20517,7 +20527,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
+ 
+     // read-ahead of the selected experts for both the up and gate weight tensors
+     // (gate is null when up/gate are merged into a single tensor)
+-    if (params->shared->cplan && params->shared->cplan->moe_expert_prefetch) {
++    if (src0_2 && params->shared->cplan && params->shared->cplan->moe_expert_prefetch) {
+         ggml_moe_prefetch_kernel_hook(dst, ith);
+     }
+ 
+@@ -20596,6 +20606,8 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
+                 matrix_row_counts[i02] += 1;
+             }
+         }
++        GGML_ASSERT(n_as <= GGML_MOE_MAX_EXPERTS);
++        g_moe_n = ggml_moe_plan(dst, matrix_row_counts, n_as, g_moe_order, params->shared->cplan && params->shared->cplan->moe_expert_prefetch);
+     }
+ 
+ #if defined GGML_EXPERT_CHUNKING
+@@ -20640,11 +20652,11 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
+     int last_acc = 0;
+     int chunk_id_ug = own_ith;
+     while (chunk_id_ug < total_chunks_ug) {
+-        int acc = last_acc, cur_a = -1, local_chunk = 0;
+-        for (int a = last_a; a < n_as; a++) {
+-            if (matrix_row_counts[a] == 0) continue;
++        int acc = last_acc, cur_a = -1, cur_io = 0, local_chunk = 0;
++        for (int io = last_a; io < g_moe_n; io++) {
+             if (chunk_id_ug < acc + chunks_per_expert_ug) {
+-                cur_a = a;
++                cur_a = g_moe_order[io];
++                cur_io = io;
+                 local_chunk = chunk_id_ug - acc;
+                 break;
+             }
+@@ -20653,7 +20665,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
+         if (cur_a < 0) {
+             break;
+         }
+-        last_a = cur_a;
++        last_a = cur_io;
+         last_acc = acc;
+ 
+         const char *src0_1_cur, *src0_2_cur, *up_b_cur = NULL, *gate_b_cur = NULL;
+@@ -26389,6 +26401,54 @@ static void ggml_compute_forward_inkling2_conv_f32(
+     size_t nby = dst->nb[1]/sizeof(float);
+     size_t nbx = src1->nb[1]/sizeof(float);
+ 
++#ifdef __ARM_NEON
++    // The same sums in the same order, 4 channels at a time and token by token, which follows the memory layout
++    if (nc == 4 && first < last && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && src2->nb[1] == 4*sizeof(float) &&
++        (!src3 || head_size % 4 == 0) && (!src3 || src3->nb[0] == sizeof(float))) {
++        const int n = last - first;
++        // inputs 3, 2 and 1 tokens before the current one; the state holds them per channel, oldest first
++        float * hist = (float *)malloc(3*n*sizeof(float));
++        for (int i = 0; i < n; ++i) {
++            const float * st = (const float *)((const char *)src0->data + (first + i)*src0->nb[1]);
++            for (int j = 0; j < 3; ++j) hist[j*n + i] = zeros ? 0.0f : st[j];
++        }
++        const float32x4_t vs = vdupq_n_f32(scale);
++        for (int it = 0; it < n_t; ++it) {
++            const float * x  = (const float *)src1->data + it*nbx + first;
++            const float * p1 = it >= 1 ? x - nbx   : hist + 2*n;
++            const float * p2 = it >= 2 ? x - 2*nbx : hist + (it + 1)*n;
++            const float * p3 = it >= 3 ? x - 3*nbx : hist + it*n;
++            const float * c  = (const float *)((const char *)src2->data + src2->nb[1]*first);
++            float * y = (float *)dst->data + it*nby + first;
++            for (int i = 0; i < n; i += 4) {
++                float32x4x4_t k = vld4q_f32(c + 4*i);
++                if (src3) {
++                    const float * h = (const float *)src3->data + it*nba + (first + i)/head_size*nc;
++                    k.val[3] = vaddq_f32(k.val[3], vdupq_n_f32(h[0]));
++                    k.val[0] = vaddq_f32(k.val[0], vdupq_n_f32(h[3]));
++                    k.val[1] = vaddq_f32(k.val[1], vdupq_n_f32(h[2]));
++                    k.val[2] = vaddq_f32(k.val[2], vdupq_n_f32(h[1]));
++                }
++                const float32x4_t x0 = vld1q_f32(x + i);
++                float32x4_t sum = vmulq_f32(k.val[3], x0);
++                sum = vfmaq_f32(sum, vld1q_f32(p3 + i), k.val[0]);
++                sum = vfmaq_f32(sum, vld1q_f32(p2 + i), k.val[1]);
++                sum = vfmaq_f32(sum, vld1q_f32(p1 + i), k.val[2]);
++                vst1q_f32(y + i, vmulq_f32(vs, vaddq_f32(sum, x0)));
++            }
++        }
++        for (int i = 0; i < n; ++i) {
++            float * st = (float *)((char *)src0->data + (first + i)*src0->nb[1]);
++            for (int j = 0; j < 3; ++j) {
++                const int it = n_t - 3 + j;   // the last 3 inputs, from the old state when there were fewer tokens
++                st[j] = it >= 0 ? ((const float *)src1->data)[it*nbx + first + i] : hist[(it + 3)*n + i];
++            }
++        }
++        free(hist);
++        return;
++    }
++#endif
++
+     float aux[16];
+     for (int ir = first; ir < last; ++ir) {
+         const float * x = (const float *)((const char *)src1->data + src1->nb[0]*ir);
+@@ -32454,6 +32514,22 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
+     return cplan;
+ }
+ 
++// true for nodes that one thread finishes in a few microseconds, less than it takes to share them
++static bool ggml_is_small_node(const struct ggml_tensor * node) {
++    switch (node->op) {
++        case GGML_OP_ADD: case GGML_OP_SUB: case GGML_OP_MUL: case GGML_OP_DIV: case GGML_OP_SCALE: case GGML_OP_FILL:
++        case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_CONCAT: case GGML_OP_PAD: case GGML_OP_SUM_ROWS:
++        case GGML_OP_RMS_NORM: case GGML_OP_FUSED_RMS_NORM: case GGML_OP_FUSED_MUL_UNARY: case GGML_OP_HADAMARD:
++        case GGML_OP_INKLING2_CLIP: case GGML_OP_INKLING2_MIX: case GGML_OP_UNARY: case GGML_OP_MUL_MAT:
++            break;
++        default:
++            return false;
++    }
++    size_t bytes = ggml_nbytes(node);
++    for (int i = 0; i < GGML_MAX_SRC; ++i) if (node->src[i]) bytes += ggml_nbytes(node->src[i]);
++    return bytes <= 40*1024;
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+ 
+diff --git a/ggml/src/iqk/iqk_cpu_ops.cpp b/ggml/src/iqk/iqk_cpu_ops.cpp
+index 0822adf..7941167 100644
+--- a/ggml/src/iqk/iqk_cpu_ops.cpp
++++ b/ggml/src/iqk/iqk_cpu_ops.cpp
+@@ -582,6 +582,43 @@ inline void fast_ht_128(const float * x, float * y, const float * s, bool before
+         vst1q_f32(y + 96 + 4 * k, o3);
+     }
+ }
++
++// Blocks of 32, 64, 256, ...: the same first stage per 32 values, then the remaining steps in the order of fast_ht.
++inline void fast_ht_n(int n, const float * x, float * y, const float * s, bool before) {
++    float scale = 1;
++    for (int h = 1; h < n; h <<= 1) scale *= 0.707106781f;
++    for (int q = 0; q < n/32; ++q) {
++        const float * xq = x + 32*q;
++        float32x4_t r[8];
++        for (int k = 0; k < 8; ++k) r[k] = vld1q_f32(xq + 4*k);
++        if (s && before) for (int k = 0; k < 8; ++k) r[k] = vmulq_f32(r[k], vld1q_f32(s + 32*q + 4*k));
++        for (int k = 0; k < 8; k += 2) {
++            const auto e = vuzp1q_f32(r[k], r[k+1]), o = vuzp2q_f32(r[k], r[k+1]);
++            const auto s1 = vaddq_f32(e, o), d1 = vsubq_f32(e, o);
++            const auto lo = vtrn1q_f32(s1, d1), hi = vtrn2q_f32(s1, d1);
++            const auto s2 = vaddq_f32(lo, hi), d2 = vsubq_f32(lo, hi);
++            const auto a = vcombine_f32(vget_low_f32(s2), vget_low_f32(d2)), b = vcombine_f32(vget_high_f32(s2), vget_high_f32(d2));
++            r[k] = vaddq_f32(a, b); r[k+1] = vsubq_f32(a, b);
++        }
++        for (int k = 0; k < 8; k += 4) for (int j = 0; j < 2; ++j) {
++            const auto a = r[k+j], b = r[k+j+2];
++            r[k+j] = vaddq_f32(a, b); r[k+j+2] = vsubq_f32(a, b);
++        }
++        for (int j = 0; j < 4; ++j) {
++            vst1q_f32(y + 32*q + 4*j,      vaddq_f32(r[j], r[j+4]));
++            vst1q_f32(y + 32*q + 4*j + 16, vsubq_f32(r[j], r[j+4]));
++        }
++    }
++    for (int h = 32; h < n; h <<= 1) {
++        for (int i = 0; i < n; i += 2*h) for (int j = i; j < i + h; j += 4) {
++            const auto a = vld1q_f32(y + j), b = vld1q_f32(y + j + h);
++            vst1q_f32(y + j, vaddq_f32(a, b)); vst1q_f32(y + j + h, vsubq_f32(a, b));
++        }
++    }
++    const auto vs = vdupq_n_f32(scale);
++    if (s && !before) for (int j = 0; j < n; j += 4) vst1q_f32(y + j, vmulq_f32(vmulq_f32(vld1q_f32(y + j), vs), vld1q_f32(s + j)));
++    else              for (int j = 0; j < n; j += 4) vst1q_f32(y + j, vmulq_f32(vld1q_f32(y + j), vs));
++}
+ #endif
+ }
+ 
+@@ -615,6 +652,10 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
+                 fast_ht_128(x, y, s, before);
+                 continue;
+             }
++            if (nh >= 32) {
++                fast_ht_n(nh, x, y, s, before);
++                continue;
++            }
+ #endif
+             if (before) {
+                 for (int j = 0; j < nh; ++j) y[j] = x[j] * s[j];
+@@ -649,6 +690,10 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
+                 fast_ht_128(x, y, nullptr, false);
+                 continue;
+             }
++            if (nh >= 32) {
++                fast_ht_n(nh, x, y, nullptr, false);
++                continue;
++            }
+ #endif
+             if (x != y) std::memcpy(y, x, nh*sizeof(float));
+             fast_ht(nh, y);
+diff --git a/ggml/src/iqk/iqk_gemm_1bit.cpp b/ggml/src/iqk/iqk_gemm_1bit.cpp
+index f4c2f9b..50c5fdb 100644
+--- a/ggml/src/iqk/iqk_gemm_1bit.cpp
++++ b/ggml/src/iqk/iqk_gemm_1bit.cpp
+@@ -3010,58 +3010,194 @@ static void mul_mat_pq2_0_r8_q8_k128(int n, const void * vx, size_t bx, const Da
+     }
+ }
+ 
+-template <int nrc_y>
+-static void mul_mat_ptq1_0_r8_q8_k128(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+-    static_assert(QK_PTQ1_0_R8_ROWS == 8);
+-    GGML_ASSERT(nrc_x%QK_PTQ1_0_R8_ROWS == 0);
+-    Q8<nrc_y, block_q8_K128> q8(info);
+-    int nb = n / QK_PQ2_0;
+-    float32x4x2_t acc[nrc_y] = {};
+-    int32x4x2_t sumi[nrc_y] = {};
+-    int8x16x4_t qx[2];
+-    DequantizerIQ1BN deq;
+-    for (int ix = 0; ix < nrc_x; ix += QK_PQ2_0_R8_ROWS) {
+-        auto iq1 = (const block_ptq1_0_r8 *)((const char *)vx + ix*bx);
++// ---- PTQ1_0_R8 unpacked to int8 for many columns at once (tile type Q8_K128_R16; on ARM a tile block has 8 rows:
++// 8 scales as f16, then 8 groups of 16 inputs x 8 rows, in the order the kernels read them)
++struct ptq_tile_block {
++    ggml_half d[8];
++    int8_t    qs[1024];
++};
++static_assert(sizeof(ptq_tile_block) == 8*(sizeof(ggml_half) + 128), "wrong tile block size/padding");
++
++// Calls f(v, trits) for the 64 vectors of 16 trits (-1, 0, 1) of a block, in the ARM layout of repack_ptq1_0_r8:
++// 5 vectors with 8 codes of 5 bits for 3 trits each (one table lookup per trit), then 8 vectors of bytes that hold 5 trits
++// as a base 3 fraction (the first digit is 0, 1 or 2 for values below 86, below 171, and above).
++struct ptq_consts {
++    uint8x16_t c1 = vdupq_n_u8(86), c2 = vdupq_n_u8(171), c3 = vdupq_n_u8(3), m5 = vdupq_n_u8(31);
++    int8x16x2_t trit[3];
++    ptq_consts() {
++        alignas(16) static const int8_t t[3][32] = {
++            {-1,-1,-1,-1,-1,-1,-1,-1,-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1},
++            {-1,-1,-1, 0, 0, 0, 1, 1, 1,-1,-1,-1, 0, 0, 0, 1, 1, 1,-1,-1,-1, 0, 0, 0, 1, 1, 1},
++            {-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1,-1, 0, 1}};
++        for (int j = 0; j < 3; ++j) trit[j] = vld1q_s8_x2(t[j]);
++    }
++};
++template <int V, int N, typename F>
++IQK_ALWAYS_INLINE inline void ptq_five(uint8x16_t q, const ptq_consts & k, const F & f) {
++    [&] <int... J> (std::integer_sequence<int, J...>) {
++        ((f(std::integral_constant<int, V+J>{}, vreinterpretq_s8_u8(vsubq_u8(vcltq_u8(q, k.c1), vcgeq_u8(q, k.c2)))),
++          q = J + 1 < N ? vmulq_u8(q, k.c3) : q), ...);
++    } (std::make_integer_sequence<int, N>{});
++}
++template <int V, typename F>
++IQK_ALWAYS_INLINE inline void ptq_three(uint8x16_t c, const ptq_consts & k, const F & f) {
++    f(std::integral_constant<int, V+0>{}, vqtbl2q_s8(k.trit[0], c));
++    f(std::integral_constant<int, V+1>{}, vqtbl2q_s8(k.trit[1], c));
++    f(std::integral_constant<int, V+2>{}, vqtbl2q_s8(k.trit[2], c));
++}
++template <typename F>
++IQK_ALWAYS_INLINE inline void ptq_unpack(const uint8_t * qs, const ptq_consts & k, const F & f) {
++    const auto b0 = vld1q_u8(qs), b1 = vld1q_u8(qs + 16), b2 = vld1q_u8(qs + 32), b3 = vld1q_u8(qs + 48), b4 = vld1q_u8(qs + 64);
++    ptq_three< 0>(vandq_u8(b0, k.m5), k, f);
++    ptq_three< 3>(vandq_u8(b1, k.m5), k, f);
++    ptq_three< 6>(vandq_u8(b2, k.m5), k, f);
++    ptq_three< 9>(vandq_u8(b3, k.m5), k, f);
++    ptq_three<12>(vandq_u8(b4, k.m5), k, f);
++    ptq_three<15>(vshrq_n_u8(vsriq_n_u8(b3, b0, 2), 3), k, f);
++    ptq_three<18>(vshrq_n_u8(vsriq_n_u8(b4, b1, 2), 3), k, f);
++    ptq_three<21>(vshrq_n_u8(vsriq_n_u8(vsriq_n_u8(vshlq_n_u8(b3, 2), vshlq_n_u8(b4, 2), 1), b2, 2), 3), k, f);
++    [&] <int... P> (std::integer_sequence<int, P...>) { (ptq_five<24 + 5*P, 5>(vld1q_u8(qs + 80 + 16*P), k, f), ...); } (std::make_integer_sequence<int, 8>{});
++}
++
++// up to 3 columns, straight from the packed weights
++template <int M>
++static void mul_mat_ptq_direct(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
++    GGML_ASSERT(nrc_x%8 == 0);
++    const int nb = n/QK_PTQ1_0;
++    const block_q8_K128 * y[M];
++    for (int c = 0; c < M; ++c) y[c] = (const block_q8_K128 *)info.src1_row(c);
++    const ptq_consts k;
++    for (int ix = 0; ix < nrc_x; ix += 8) {
++        auto x = (const block_ptq1_0_r8 *)((const char *)vx + ix*bx);
++        float32x4_t acc[2*M] = {};
+         for (int ib = 0; ib < nb; ++ib) {
+-            auto d16 = vld1q_f16((const float16_t *)iq1[ib].d);
+-            float32x4x2_t vd = { vcvt_f32_f16(vget_low_f16(d16)), vcvt_f32_f16(vget_high_f16(d16)) };
+-            for (int k = 0; k < QK_PTQ1_0/32; ++k) {
+-                for (int j = 0; j < 2; ++j) {
+-                    deq.prepare_iq1bn_quants_nosub(iq1[ib].qs + 4*k + 2*j + 0, qx[0]);
+-                    deq.prepare_iq1bn_quants_nosub(iq1[ib].qs + 4*k + 2*j + 1, qx[1]);
+-                    for (int iy = 0; iy < nrc_y; ++iy) {
+-                        auto qy = vld1q_s8(q8.y[iy][ib].qs + 32*k + 16*j);
+-                        sumi[iy].val[0] = vdotq_laneq_s32(sumi[iy].val[0], qx[0].val[0], qy, 0);
+-                        sumi[iy].val[1] = vdotq_laneq_s32(sumi[iy].val[1], qx[0].val[1], qy, 0);
+-                        sumi[iy].val[0] = vdotq_laneq_s32(sumi[iy].val[0], qx[0].val[2], qy, 1);
+-                        sumi[iy].val[1] = vdotq_laneq_s32(sumi[iy].val[1], qx[0].val[3], qy, 1);
+-                        sumi[iy].val[0] = vdotq_laneq_s32(sumi[iy].val[0], qx[1].val[0], qy, 2);
+-                        sumi[iy].val[1] = vdotq_laneq_s32(sumi[iy].val[1], qx[1].val[1], qy, 2);
+-                        sumi[iy].val[0] = vdotq_laneq_s32(sumi[iy].val[0], qx[1].val[2], qy, 3);
+-                        sumi[iy].val[1] = vdotq_laneq_s32(sumi[iy].val[1], qx[1].val[3], qy, 3);
+-                    }
+-                }
+-            }
+-            for (int iy = 0; iy < nrc_y; ++iy) {
+-                auto sub = vdupq_n_s32(q8.y[iy][ib].s);
+-                sumi[iy].val[0] = vsubq_s32(sumi[iy].val[0], sub);
+-                sumi[iy].val[1] = vsubq_s32(sumi[iy].val[1], sub);
+-                auto d8 = vdupq_n_f32(q8.y[iy][ib].d);
+-                auto dxy1 = vmulq_f32(vd.val[0], d8);
+-                auto dxy2 = vmulq_f32(vd.val[1], d8);
+-                acc[iy].val[0] = vfmaq_f32(acc[iy].val[0], dxy1, vcvtq_f32_s32(sumi[iy].val[0]));
+-                acc[iy].val[1] = vfmaq_f32(acc[iy].val[1], dxy2, vcvtq_f32_s32(sumi[iy].val[1]));
+-                sumi[iy].val[0] = sumi[iy].val[1] = vdupq_n_s32(0);
+-            }
++            int32x4_t sum[2*M] = {};
++            const int8_t * q[M];
++            for (int c = 0; c < M; ++c) q[c] = y[c][ib].qs;
++            ptq_unpack((const uint8_t *)x[ib].qs, k, [&] (auto v, int8x16_t t) {
++                constexpr int V = decltype(v)::value;   // rows 4*(V%2) ... +3, inputs 4*(V/2) ... +3
++                for (int c = 0; c < M; ++c) sum[2*c + V%2] = vdotq_laneq_s32(sum[2*c + V%2], t, vld1q_s8(q[c] + 16*(V/8)), (V/2)%4);
++            });
++            const auto d16 = vld1q_f16((const float16_t *)x[ib].d);
++            const auto d1 = vcvt_f32_f16(vget_low_f16(d16)), d2 = vcvt_f32_f16(vget_high_f16(d16));
++            for (int c = 0; c < M; ++c) {
++                const auto dy = vdupq_n_f32(y[c][ib].d);
++                acc[2*c+0] = vfmaq_f32(acc[2*c+0], vmulq_f32(d1, dy), vcvtq_f32_s32(sum[2*c+0]));
++                acc[2*c+1] = vfmaq_f32(acc[2*c+1], vmulq_f32(d2, dy), vcvtq_f32_s32(sum[2*c+1]));
++            }
++        }
++        for (int c = 0; c < M; ++c) { info.store(ix+0, c, acc[2*c+0]); info.store(ix+4, c, acc[2*c+1]); }
++    }
++}
++
++static void iqk_convert_ptq1_0_r8_tile(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
++    const int nb = n/QK_PTQ1_0;
++    const size_t by = ggml_row_size(GGML_TYPE_Q8_K128_R16, n); // the callers address the rows with this stride
++    GGML_ASSERT(8*by >= nb*sizeof(ptq_tile_block));
++    const ptq_consts k;
++    for (int ix = 0; ix < nrc_x; ix += 8) {
++        auto x = (const block_ptq1_0_r8 *)((const char *)vx + ix*bx);
++        auto y = (ptq_tile_block *)((char *)vy + ix*by);
++        for (int ib = 0; ib < nb; ++ib, ++y) {
++            std::memcpy(y->d, x[ib].d, sizeof(y->d));
++            ptq_unpack((const uint8_t *)x[ib].qs, k, [y] (auto v, int8x16_t t) { vst1q_s8(y->qs + 16*v, t); });
+         }
+-        for (int iy = 0; iy < nrc_y; ++iy) {
+-            info.store(ix+0, iy, acc[iy].val[0]);
+-            info.store(ix+4, iy, acc[iy].val[1]);
+-            acc[iy].val[0] = acc[iy].val[1] = vdupq_n_f32(0.0f);
++    }
++}
++
++// 8 rows x 4 columns, nb blocks of 128 inputs; y points at the quants of 4 q8_K128 columns, the scale is 16 bytes
++// before them. In assembly with fixed registers: GCC 14 moves the sums to memory and back around the SDOTs.
++// v0-v7 acc, v8 column scales, v9, v10 row scales, v12-v15 activations, v16-v23 sums, v24-v31 weights and products
++#define IQK_T8_SDOT(W0, W1, L) \
++    "sdot v16.4s, v" #W0 ".16b, v12.4b[" #L "]\n" "sdot v17.4s, v" #W1 ".16b, v12.4b[" #L "]\n" \
++    "sdot v18.4s, v" #W0 ".16b, v13.4b[" #L "]\n" "sdot v19.4s, v" #W1 ".16b, v13.4b[" #L "]\n" \
++    "sdot v20.4s, v" #W0 ".16b, v14.4b[" #L "]\n" "sdot v21.4s, v" #W1 ".16b, v14.4b[" #L "]\n" \
++    "sdot v22.4s, v" #W0 ".16b, v15.4b[" #L "]\n" "sdot v23.4s, v" #W1 ".16b, v15.4b[" #L "]\n"
++static inline void ptq_tile_8x4(int64_t nb, const char * w, const int8_t * const * y, float * acc) {
++    static_assert(offsetof(block_q8_K128, qs) == 16 && sizeof(block_q8_K128) == 144, "unexpected q8_K128 layout");
++    const int8_t * y0 = y[0], * y1 = y[1], * y2 = y[2], * y3 = y[3];
++    int64_t cnt;
++    __asm__ __volatile__(
++        "ldp q0, q1, [%[acc]]\n" "ldp q2, q3, [%[acc], #32]\n" "ldp q4, q5, [%[acc], #64]\n" "ldp q6, q7, [%[acc], #96]\n"
++        "1:\n"
++        "ldur s8, [%[y0], #-16]\n" "ldur s11, [%[y1], #-16]\n" "ldur s12, [%[y2], #-16]\n" "ldur s13, [%[y3], #-16]\n"
++        "ldr q9, [%[w]], #16\n" "mov v8.s[1], v11.s[0]\n" "mov v8.s[2], v12.s[0]\n" "mov v8.s[3], v13.s[0]\n"
++        "fcvtl2 v10.4s, v9.8h\n" "fcvtl v9.4s, v9.4h\n"
++        "movi v16.2d, #0\n" "movi v17.2d, #0\n" "movi v18.2d, #0\n" "movi v19.2d, #0\n"
++        "movi v20.2d, #0\n" "movi v21.2d, #0\n" "movi v22.2d, #0\n" "movi v23.2d, #0\n"
++        "mov %[c], #8\n"
++        "2:\n"
++        "ldr q12, [%[y0]], #16\n" "ldr q13, [%[y1]], #16\n" "ldp q24, q25, [%[w]]\n" "ldr q14, [%[y2]], #16\n" "ldr q15, [%[y3]], #16\n"
++        "ldp q26, q27, [%[w], #32]\n" IQK_T8_SDOT(24, 25, 0)
++        "ldp q28, q29, [%[w], #64]\n" IQK_T8_SDOT(26, 27, 1)
++        "ldp q30, q31, [%[w], #96]\n" IQK_T8_SDOT(28, 29, 2)
++        "add %[w], %[w], #128\n" "subs %[c], %[c], #1\n" IQK_T8_SDOT(30, 31, 3)
++        "b.ne 2b\n"
++        "fmul v24.4s, v9.4s, v8.s[0]\n" "scvtf v16.4s, v16.4s\n" "fmul v25.4s, v10.4s, v8.s[0]\n" "scvtf v17.4s, v17.4s\n"
++        "fmul v26.4s, v9.4s, v8.s[1]\n" "scvtf v18.4s, v18.4s\n" "fmul v27.4s, v10.4s, v8.s[1]\n" "scvtf v19.4s, v19.4s\n"
++        "fmul v28.4s, v9.4s, v8.s[2]\n" "scvtf v20.4s, v20.4s\n" "fmul v29.4s, v10.4s, v8.s[2]\n" "scvtf v21.4s, v21.4s\n"
++        "fmul v30.4s, v9.4s, v8.s[3]\n" "scvtf v22.4s, v22.4s\n" "fmul v31.4s, v10.4s, v8.s[3]\n" "scvtf v23.4s, v23.4s\n"
++        "fmla v0.4s, v24.4s, v16.4s\n" "fmla v1.4s, v25.4s, v17.4s\n" "fmla v2.4s, v26.4s, v18.4s\n" "fmla v3.4s, v27.4s, v19.4s\n"
++        "fmla v4.4s, v28.4s, v20.4s\n" "fmla v5.4s, v29.4s, v21.4s\n" "fmla v6.4s, v30.4s, v22.4s\n" "fmla v7.4s, v31.4s, v23.4s\n"
++        "add %[y0], %[y0], #16\n" "add %[y1], %[y1], #16\n" "add %[y2], %[y2], #16\n" "add %[y3], %[y3], #16\n"
++        "subs %[n], %[n], #1\n"
++        "b.ne 1b\n"
++        "stp q0, q1, [%[acc]]\n" "stp q2, q3, [%[acc], #32]\n" "stp q4, q5, [%[acc], #64]\n" "stp q6, q7, [%[acc], #96]\n"
++        : [n] "+r"(nb), [c] "=&r"(cnt), [w] "+r"(w), [y0] "+r"(y0), [y1] "+r"(y1), [y2] "+r"(y2), [y3] "+r"(y3)
++        : [acc] "r"(acc)
++        : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
++          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
++}
++#undef IQK_T8_SDOT
++
++template <int M>
++static inline void ptq_tile_cols(int nb, const ptq_tile_block * x, const int8_t * const * y, float32x4_t * acc) {
++    for (int ib = 0; ib < nb; ++ib) {
++        int32x4_t sum[2*M] = {};
++        for (int g = 0; g < 8; ++g) {
++            const auto w1 = vld1q_s8_x4(x[ib].qs + 128*g), w2 = vld1q_s8_x4(x[ib].qs + 128*g + 64);
++            for (int c = 0; c < M; ++c) {
++                const auto q = vld1q_s8(y[c] + 144*ib + 16*g);
++                sum[2*c+0] = vdotq_laneq_s32(vdotq_laneq_s32(sum[2*c+0], w1.val[0], q, 0), w1.val[2], q, 1);
++                sum[2*c+1] = vdotq_laneq_s32(vdotq_laneq_s32(sum[2*c+1], w1.val[1], q, 0), w1.val[3], q, 1);
++                sum[2*c+0] = vdotq_laneq_s32(vdotq_laneq_s32(sum[2*c+0], w2.val[0], q, 2), w2.val[2], q, 3);
++                sum[2*c+1] = vdotq_laneq_s32(vdotq_laneq_s32(sum[2*c+1], w2.val[1], q, 2), w2.val[3], q, 3);
++            }
++        }
++        const auto d16 = vld1q_f16((const float16_t *)x[ib].d);
++        const auto d1 = vcvt_f32_f16(vget_low_f16(d16)), d2 = vcvt_f32_f16(vget_high_f16(d16));
++        for (int c = 0; c < M; ++c) {
++            float dy; std::memcpy(&dy, y[c] + 144*ib - 16, sizeof(dy));
++            acc[2*c+0] = vfmaq_f32(acc[2*c+0], vmulq_n_f32(d1, dy), vcvtq_f32_s32(sum[2*c+0]));
++            acc[2*c+1] = vfmaq_f32(acc[2*c+1], vmulq_n_f32(d2, dy), vcvtq_f32_s32(sum[2*c+1]));
+         }
+     }
+ }
+ 
++template <int M>
++static inline void ptq_tile_strip(int nb, const void * x, const int8_t * const * y, const DataInfo& info, int ix, int iy0) {
++    float32x4_t acc[2*M] = {};
++    if constexpr (M == 4) ptq_tile_8x4(nb, (const char *)x, y, (float *)acc);
++    else ptq_tile_cols<M>(nb, (const ptq_tile_block *)x, y, acc);
++    for (int c = 0; c < M; ++c) {
++        info.store(ix+0, iy0+c, acc[2*c+0]);
++        info.store(ix+4, iy0+c, acc[2*c+1]);
++    }
++}
++
++template <int nrc_y>
++static void mul_mat_ptq_tile_q8_k128(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
++    GGML_ASSERT(nrc_x%8 == 0);
++    const int nb = n/128;
++    const int8_t * y[nrc_y];
++    for (int iy = 0; iy < nrc_y; ++iy) y[iy] = ((const block_q8_K128 *)info.src1_row(iy))->qs;
++    for (int ix = 0; ix < nrc_x; ix += 8) {
++        const void * x = (const char *)vx + ix*bx;
++        ptq_tile_strip<(nrc_y < 4 ? nrc_y : 4)>(nb, x, y, info, ix, 0);
++        if constexpr (nrc_y > 4) ptq_tile_strip<nrc_y - 4>(nb, x, y + 4, info, ix, 4);
++    }
++}
++
+ template <int nrc_y>
+ static void mul_mat_iq1_s_r4_q8_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+     GGML_ASSERT(nrc_x%4 == 0);
+@@ -3628,9 +3764,15 @@ bool iqk_set_kernels_1bit(int ne00, int typeA, int typeB, std::array<mul_mat_t,
+             expected_Btype = GGML_TYPE_Q8_K128;
+             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_pq2_0_r8_q8_k128, funcs);
+             break;
++        case GGML_TYPE_Q8_K128_R16: // the unpacked tiles of PTQ1_0_R8
++            if (ne00 % 128 != 0) return false;
++            expected_Btype = GGML_TYPE_Q8_K128;
++            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_ptq_tile_q8_k128, funcs);
++            break;
+         case GGML_TYPE_PTQ1_0_R8:
+             expected_Btype = GGML_TYPE_Q8_K128;
+-            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_ptq1_0_r8_q8_k128, funcs);
++            // 4 columns and more use the tiles
++            funcs[0] = mul_mat_ptq_direct<1>; funcs[1] = mul_mat_ptq_direct<2>; funcs[2] = mul_mat_ptq_direct<3>;
+             break;
+         default:
+             return false;
+@@ -3641,6 +3783,11 @@ bool iqk_set_kernels_1bit(int ne00, int typeA, int typeB, std::array<mul_mat_t,
+ }
+ 
+ bool iqk_convert_1bit_q80_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
++    if (type == GGML_TYPE_PTQ1_0_R8) {
++        if (n%128 != 0 || nrc_x%8 != 0) return false;
++        iqk_convert_ptq1_0_r8_tile(n, vx, bx, vy, nrc_x);
++        return true;
++    }
+     if (n%QK_K != 0 || nrc_x%8 != 0) return false;
+     switch (ggml_type(type)) {
+         case GGML_TYPE_IQ1_S: iqk_convert_iq1_s_q8_k_r8(n, vx, bx, vy, nrc_x); break;
+diff --git a/ggml/src/iqk/iqk_gemm_kquants.cpp b/ggml/src/iqk/iqk_gemm_kquants.cpp
+index 5911831..ca227ff 100644
+--- a/ggml/src/iqk/iqk_gemm_kquants.cpp
++++ b/ggml/src/iqk/iqk_gemm_kquants.cpp
+@@ -4977,6 +4977,150 @@ void iqk_convert_iq4_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
+     }
+ }
+ 
++
++// ---- Q5_K_R4 unpacked once for many columns (GGML_TYPE_Q5_K_T8): two strips of 4 rows side by side
++struct block_q5_k_t8 {
++    int8_t  qs[2048];       // 8 sub-blocks of 32 inputs, each 8 groups of 4 inputs x (4 rows of strip 0, 4 rows of strip 1)
++    int32_t scales[8][2][4];
++    float   mins[8][2][4];  // -min*scale, as the direct kernel computes it
++    float   d[2][4];
++};
++static_assert(sizeof(block_q5_k_t8) == 8*324, "wrong q5_k_t8 block size/padding");
++
++void iqk_convert_q5_k_r4_t8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
++    const int nbl = n/QK_K;
++    const size_t by = ggml_row_size(GGML_TYPE_Q5_K_T8, n);
++    const auto mf = vdupq_n_u8(0xf), m30 = vdupq_n_u8(0x30), m10 = vdupq_n_u8(0x10);
++    int8x16_t qx[8];
++    for (int ix = 0; ix < nrc_x; ix += 4) {
++        const int st = (ix/4)%2;
++        auto x = (const block_q5_k_r4 *)((const char *)vx + ix*bx);
++        auto y = (block_q5_k_t8 *)((char *)vy + (ix - 4*st)*by);
++        for (int ibl = 0; ibl < nbl; ++ibl) {
++            vst1q_f32(y[ibl].d[st], vcvt_f32_f16(vld1_f16((const float16_t *)x[ibl].d)));
++            auto m4 = vcvt_f32_f16(vld1_f16((const float16_t *)x[ibl].d+4));
++            m4 = vmulq_f32(m4, vdupq_n_f32(-1.f));
++            const auto sl = vld1q_u8_x2(x[ibl].scales_l);
++            const auto sh = vld1q_u8(x[ibl].scales_h);
++            const uint8x16_t im[2] = { vorrq_u8(vshrq_n_u8(sl.val[0], 4), vandq_u8(vshlq_n_u8(sh, 2), m30)), vorrq_u8(vshrq_n_u8(sl.val[1], 4), vandq_u8(vshrq_n_u8(sh, 2), m30)) };
++            const uint8x16_t is[2] = { vorrq_u8(vandq_u8(sl.val[0], mf), vandq_u8(vshlq_n_u8(sh, 4), m30)), vorrq_u8(vandq_u8(sl.val[1], mf), vandq_u8(sh, m30)) };
++            uint8_t im8[32], is8[32];
++            vst1q_u8(im8, im[0]); vst1q_u8(im8 + 16, im[1]); vst1q_u8(is8, is[0]); vst1q_u8(is8 + 16, is[1]);
++            for (int sb = 0; sb < 8; ++sb) {
++                const auto m32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(im8 + 4*sb - (sb == 7 ? 4 : 0))))));
++                const auto m32h = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(vmovl_u8(vld1_u8(im8 + 4*sb - (sb == 7 ? 4 : 0))))));
++                const auto s32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(is8 + 4*sb - (sb == 7 ? 4 : 0))))));
++                const auto s32h = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(vmovl_u8(vld1_u8(is8 + 4*sb - (sb == 7 ? 4 : 0))))));
++                vst1q_s32(y[ibl].scales[sb][st], sb == 7 ? s32h : s32);
++                vst1q_f32(y[ibl].mins[sb][st], vmulq_f32(m4, vcvtq_f32_s32(sb == 7 ? m32h : m32)));
++                auto lbits = vld1q_u8_x4(x[ibl].qs + 64*sb);
++                auto hbits2 = vld1q_u8(x[ibl].qh + 16*sb);
++                auto hbits1 = vshlq_n_u8(hbits2, 4);
++                prepare_q4_k_quants(mf, lbits, qx);
++                qx[0] = vorrq_u8(qx[0], vandq_u8(m10, hbits1));
++                qx[1] = vorrq_u8(qx[1], vandq_u8(m10, hbits2));
++                qx[2] = vorrq_u8(qx[2], vandq_u8(m10, vshrq_n_u8(hbits1, 2)));
++                qx[3] = vorrq_u8(qx[3], vandq_u8(m10, vshrq_n_u8(hbits2, 2)));
++                qx[4] = vorrq_u8(qx[4], vandq_u8(m10, vshrq_n_u8(hbits1, 1)));
++                qx[5] = vorrq_u8(qx[5], vandq_u8(m10, vshrq_n_u8(hbits2, 1)));
++                qx[6] = vorrq_u8(qx[6], vandq_u8(m10, vshrq_n_u8(hbits1, 3)));
++                qx[7] = vorrq_u8(qx[7], vandq_u8(m10, vshrq_n_u8(hbits2, 3)));
++                for (int g = 0; g < 8; ++g) vst1q_s8(y[ibl].qs + 256*sb + 32*g + 16*st, qx[g < 4 ? 2*g : 2*(g - 4) + 1]);
++            }
++        }
++    }
++}
++
++// integer part of one block of 256 inputs, 8 rows x 4 columns: isum = sum over sub-blocks of scale * (weights . activations)
++#define IQK_T8_SDOT(W0, W1, L) \
++    "sdot v16.4s, v" #W0 ".16b, v12.4b[" #L "]\n" "sdot v17.4s, v" #W1 ".16b, v12.4b[" #L "]\n" \
++    "sdot v18.4s, v" #W0 ".16b, v13.4b[" #L "]\n" "sdot v19.4s, v" #W1 ".16b, v13.4b[" #L "]\n" \
++    "sdot v20.4s, v" #W0 ".16b, v14.4b[" #L "]\n" "sdot v21.4s, v" #W1 ".16b, v14.4b[" #L "]\n" \
++    "sdot v22.4s, v" #W0 ".16b, v15.4b[" #L "]\n" "sdot v23.4s, v" #W1 ".16b, v15.4b[" #L "]\n"
++#define IQK_T8_LOAD_Y "ldr q12, [%[y0]], #16\n" "ldr q13, [%[y1]], #16\n" "ldr q14, [%[y2]], #16\n" "ldr q15, [%[y3]], #16\n"
++inline void q5_k_t8_8x4(const int8_t * w, const int32_t * sc, const int8_t * y0, const int8_t * y1, const int8_t * y2, const int8_t * y3, int32_t * isum) {
++    int64_t n = 8;
++    __asm__ __volatile__(
++        "movi v0.2d, #0\n" "movi v1.2d, #0\n" "movi v2.2d, #0\n" "movi v3.2d, #0\n" "movi v4.2d, #0\n" "movi v5.2d, #0\n" "movi v6.2d, #0\n" "movi v7.2d, #0\n"
++        "1:\n"
++        IQK_T8_LOAD_Y
++        "movi v16.2d, #0\n" "movi v17.2d, #0\n" "movi v18.2d, #0\n" "movi v19.2d, #0\n" "ldp q24, q25, [%[w]]\n" "ldp q26, q27, [%[w], #32]\n"
++        "movi v20.2d, #0\n" "movi v21.2d, #0\n" "movi v22.2d, #0\n" "movi v23.2d, #0\n" "ldp q28, q29, [%[w], #64]\n" "ldp q30, q31, [%[w], #96]\n"
++        IQK_T8_SDOT(24, 25, 0) IQK_T8_SDOT(26, 27, 1) "ldp q24, q25, [%[w], #128]\n" "ldp q26, q27, [%[w], #160]\n"
++        IQK_T8_SDOT(28, 29, 2) IQK_T8_SDOT(30, 31, 3) "ldp q28, q29, [%[w], #192]\n" "ldp q30, q31, [%[w], #224]\n"
++        IQK_T8_LOAD_Y "ldp q8, q9, [%[s]], #32\n" "add %[w], %[w], #256\n"
++        IQK_T8_SDOT(24, 25, 0) IQK_T8_SDOT(26, 27, 1) IQK_T8_SDOT(28, 29, 2) IQK_T8_SDOT(30, 31, 3)
++        "subs %[n], %[n], #1\n"
++        "mla v0.4s, v16.4s, v8.4s\n" "mla v1.4s, v17.4s, v9.4s\n" "mla v2.4s, v18.4s, v8.4s\n" "mla v3.4s, v19.4s, v9.4s\n"
++        "mla v4.4s, v20.4s, v8.4s\n" "mla v5.4s, v21.4s, v9.4s\n" "mla v6.4s, v22.4s, v8.4s\n" "mla v7.4s, v23.4s, v9.4s\n"
++        "b.ne 1b\n"
++        "stp q0, q1, [%[o]]\n" "stp q2, q3, [%[o], #32]\n" "stp q4, q5, [%[o], #64]\n" "stp q6, q7, [%[o], #96]\n"
++        : [n] "+r"(n), [w] "+r"(w), [s] "+r"(sc), [y0] "+r"(y0), [y1] "+r"(y1), [y2] "+r"(y2), [y3] "+r"(y3)
++        : [o] "r"(isum)
++        : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v12", "v13", "v14", "v15",
++          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
++}
++#undef IQK_T8_LOAD_Y
++#undef IQK_T8_SDOT
++
++template <int M>
++inline void q5_k_t8_strip(int nbl, const block_q5_k_t8 * x, const block_q8_K * const * y, const DataInfo& info, int ix, int iy0) {
++    float32x4_t acc[2*M] = {};
++    int32_t isum[8*M];
++    for (int ibl = 0; ibl < nbl; ++ibl) {
++        if constexpr (M == 4) {
++            q5_k_t8_8x4(x[ibl].qs, x[ibl].scales[0][0], y[0][ibl].qs, y[1][ibl].qs, y[2][ibl].qs, y[3][ibl].qs, isum);
++        } else {
++            for (int c = 0; c < M; ++c) {
++                int32x4_t s[2] = {};
++                for (int sb = 0; sb < 8; ++sb) for (int st = 0; st < 2; ++st) {
++                    auto t = vdupq_n_s32(0);
++                    const auto q = vld1q_s8_x2(y[c][ibl].qs + 32*sb);
++                    const int8_t * w = x[ibl].qs + 256*sb + 16*st;
++                    for (int h = 0; h < 2; ++h, w += 128) {
++                        t = vdotq_laneq_s32(t, vld1q_s8(w), q.val[h], 0); t = vdotq_laneq_s32(t, vld1q_s8(w + 32), q.val[h], 1);
++                        t = vdotq_laneq_s32(t, vld1q_s8(w + 64), q.val[h], 2); t = vdotq_laneq_s32(t, vld1q_s8(w + 96), q.val[h], 3);
++                    }
++                    s[st] = vmlaq_s32(s[st], vld1q_s32(x[ibl].scales[sb][st]), t);
++                }
++                vst1q_s32(isum + 8*c, s[0]); vst1q_s32(isum + 8*c + 4, s[1]);
++            }
++        }
++        for (int c = 0; c < M; ++c) {
++            const auto d = vdupq_n_f32(y[c][ibl].d);
++            for (int is = 0; is < 2; ++is) {
++                const auto m8 = vld1q_f32((const float *)y[c][ibl].bsums + 4*is);
++                for (int st = 0; st < 2; ++st) {
++                    auto a = acc[2*c + st];
++                    a = vmlaq_laneq_f32(a, vld1q_f32(x[ibl].mins[4*is+0][st]), m8, 0);
++                    a = vmlaq_laneq_f32(a, vld1q_f32(x[ibl].mins[4*is+1][st]), m8, 1);
++                    a = vmlaq_laneq_f32(a, vld1q_f32(x[ibl].mins[4*is+2][st]), m8, 2);
++                    a = vmlaq_laneq_f32(a, vld1q_f32(x[ibl].mins[4*is+3][st]), m8, 3);
++                    acc[2*c + st] = a;
++                }
++            }
++            for (int st = 0; st < 2; ++st) {
++                acc[2*c + st] = vfmaq_f32(acc[2*c + st], vmulq_f32(vld1q_f32(x[ibl].d[st]), d), vcvtq_f32_s32(vld1q_s32(isum + 8*c + 4*st)));
++            }
++        }
++    }
++    for (int c = 0; c < M; ++c) {
++        info.store(ix+0, iy0+c, acc[2*c+0]);
++        info.store(ix+4, iy0+c, acc[2*c+1]);
++    }
++}
++
++template <int nrc_y>
++void mul_mat_q5_k_t8_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
++    GGML_ASSERT(nrc_x%8 == 0);
++    Q8<nrc_y, block_q8_K> q8(info);
++    const int nbl = n/QK_K;
++    for (int ix = 0; ix < nrc_x; ix += 8) {
++        auto x = (const block_q5_k_t8 *)((const char *)vx + ix*bx);
++        q5_k_t8_strip<(nrc_y < 4 ? nrc_y : 4)>(nbl, x, q8.y, info, ix, 0);
++        if constexpr (nrc_y > 4) q5_k_t8_strip<nrc_y - 4>(nbl, x, q8.y + 4, info, ix, 4);
++    }
++}
+ }
+ 
+ bool iqk_convert_kquants_q8X_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+@@ -4986,6 +5130,7 @@ bool iqk_convert_kquants_q8X_r8(int type, int n, const void * vx, size_t bx, voi
+         case GGML_TYPE_Q4_K: iqk_convert_q4_k_q8_1_r8(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_Q5_K: iqk_convert_q5_k_q8_1_r8(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_Q6_K: iqk_convert_q6_k_q8_0_r8(n, vx, bx, vy, nrc_x); break;
++        case GGML_TYPE_Q5_K_R4: iqk_convert_q5_k_r4_t8(n, vx, bx, vy, nrc_x); break;
+         case GGML_TYPE_IQ4_XS: iqk_convert_iq4_xs_q8_k_r8(n, vx, bx, vy, nrc_x); break;
+         default: return false;
+     }
+@@ -4995,7 +5140,7 @@ bool iqk_convert_kquants_q8X_r8(int type, int n, const void * vx, size_t bx, voi
+ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, [[maybe_unused]] mul_mat_t& func16) {
+ 
+     auto etypeA = ggml_type(typeA);
+-    auto expected_type_B = etypeA == GGML_TYPE_IQ4_XS_R8 || etypeA == GGML_TYPE_Q4_K_R4 || etypeA == GGML_TYPE_Q5_K_R4 ? GGML_TYPE_Q8_K32
++    auto expected_type_B = etypeA == GGML_TYPE_IQ4_XS_R8 || etypeA == GGML_TYPE_Q4_K_R4 || etypeA == GGML_TYPE_Q5_K_R4 || etypeA == GGML_TYPE_Q5_K_T8 ? GGML_TYPE_Q8_K32
+                          //: etypeA == GGML_TYPE_Q8_K_R8 ? GGML_TYPE_Q8_KR8
+                          : etypeA == GGML_TYPE_Q8_KV || etypeA == GGML_TYPE_Q8_KV_R8 ? GGML_TYPE_Q8_KV
+                          : etypeA == GGML_TYPE_Q6_K ? GGML_TYPE_Q8_0_X4
+@@ -5036,6 +5181,9 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
+         case GGML_TYPE_Q4_K_R4:
+             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q4_k_r4_q8_k, kernels)
+             break;
++        case GGML_TYPE_Q5_K_T8:
++            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q5_k_t8_q8_k, kernels)
++            break;
+         case GGML_TYPE_Q5_K_R4:
+             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q5_k_r4_q8_k, kernels)
+             break;
+diff --git a/ggml/src/iqk/iqk_mul_mat.cpp b/ggml/src/iqk/iqk_mul_mat.cpp
+index 5a4504a..f8a1456 100644
+--- a/ggml/src/iqk/iqk_mul_mat.cpp
++++ b/ggml/src/iqk/iqk_mul_mat.cpp
+@@ -393,6 +393,8 @@ struct MulMat {
+             case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_MXFP4_R8: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_Q2_0_R8: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
++            case GGML_TYPE_Q5_K_R4: return nrc_y >= 16 ? GGML_TYPE_Q5_K_T8 : type;
++            case GGML_TYPE_PTQ1_0_R8: return nrc_y >= 4 ? GGML_TYPE_Q8_K128_R16 : type; // tiles of 8 rows, see iqk_gemm_1bit.cpp
+             case GGML_TYPE_NVFP4_KS: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+             case GGML_TYPE_IQ2_KT : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+@@ -495,6 +497,7 @@ struct MulMat {
+             case GGML_TYPE_Q1_0_G128_R8:
+             case GGML_TYPE_PQ2_0_R8:
+             case GGML_TYPE_PTQ1_0_R8:
++            case GGML_TYPE_Q5_K_T8:
+             case GGML_TYPE_Q2_0_R8: return 8;
+             case GGML_TYPE_Q8_K_R16:
+             case GGML_TYPE_IQ4_KS_R16:
+@@ -623,6 +626,7 @@ bool iqk_convert_repack(int typeA, int n, const void * vx, size_t bx, void * vy,
+             return iqk_convert_legacy_quants_q8_r8(typeA, n, vx, bx, vy, nrc_x);
+         case GGML_TYPE_IQ1_S:
+         case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_PTQ1_0_R8:
+         //case GGML_TYPE_IQ1_S_R4:
+         //case GGML_TYPE_IQ1_M_R4:
+         //case GGML_TYPE_IQ1_BN:
+@@ -809,7 +813,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
+ 
+ #ifdef __aarch64__
+         // 16 converted rows and 8 columns fit in a 64 kB first level cache (tested on a Cortex-A76)
+-        const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 ? 16 : 32;
++        const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 || dequant_type == GGML_TYPE_Q8_K128_R16 || dequant_type == GGML_TYPE_Q5_K_T8 ? 16 : 32;
+ #else
+         constexpr int k_x_step = 32;
+ #endif
+@@ -1088,7 +1092,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
+ 
+ #ifdef __aarch64__
+             // 16 converted rows and 8 columns fit in a 64 kB first level cache (tested on a Cortex-A76)
+-            const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 ? 16 : 64;
++            const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 || dequant_type == GGML_TYPE_Q8_K128_R16 ? 16 : 64;
+ #else
+             constexpr int k_x_step = 64;
+ #endif
+@@ -1294,6 +1298,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& m, int /*Ny*/) {
+         case GGML_TYPE_Q2_K_R4:
+         case GGML_TYPE_Q3_K_R4:
+         case GGML_TYPE_Q4_K_R4:
++        case GGML_TYPE_Q5_K_T8:
+         case GGML_TYPE_Q5_K_R4:
+         case GGML_TYPE_Q6_K_R4:
+         case GGML_TYPE_IQ4_XS_R8:
+@@ -1363,6 +1368,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& m, int /*Ny*/) {
+         case GGML_TYPE_Q1_0_G128:
+         case GGML_TYPE_Q1_0_G128_R8:
+         case GGML_TYPE_PQ2_0_R8:
++        case GGML_TYPE_Q8_K128_R16:
+         case GGML_TYPE_PTQ1_0_R8:
+             return iqk_set_kernels_1bit(ne00, typeA, typeB, m.funcs, m.func16);
+         case GGML_TYPE_IQ1_KT:
+diff --git a/ggml/src/iqk/iqk_quantize.cpp b/ggml/src/iqk/iqk_quantize.cpp
+index 9473ef9..abc256a 100644
+--- a/ggml/src/iqk/iqk_quantize.cpp
++++ b/ggml/src/iqk/iqk_quantize.cpp
+@@ -12405,6 +12405,58 @@ void dequant_block_ptq1_0(const block_ptq1_0 & x, uint8_t * y) {
+ }
+ }
+ 
++#ifdef __aarch64__
++// The layout of PTQ1_0_R8 on ARM, made for the kernels in iqk_gemm_1bit.cpp. A block has 64 vectors of 16 trits, and all
++// 16 lanes are packed alike: vectors 0 to 23 as 8 codes of 5 bits for 3 trits (5 bytes: codes 0 to 4 in the low bits, codes
++// 5 to 7 spread over the high ones), vectors 24 to 63 as 8 bytes with 5 trits each (base 3 fractions).
++static void ptq_pack_block(const uint8_t * trits, uint8_t * out) {
++    struct table { uint8_t t[243]; table() { for (int i = 0; i < 243; ++i) t[i] = (256*i + 242)/243; } };
++    static const table fraction;
++    auto five = [&] (int v, uint8_t * o) {
++        const uint8_t * t = trits + 16*v;
++        uint8_t idx[16];
++        for (int l = 0; l < 16; ++l) idx[l] = 81*t[l] + 27*t[16 + l] + 9*t[32 + l] + 3*t[48 + l] + t[64 + l];
++        for (int l = 0; l < 16; ++l) o[l] = fraction.t[idx[l]];
++    };
++    uint8_t c[8][16];
++    for (int g = 0; g < 8; ++g) for (int l = 0; l < 16; ++l) c[g][l] = 9*trits[48*g + l] + 3*trits[48*g + 16 + l] + trits[48*g + 32 + l];
++    for (int l = 0; l < 16; ++l) {
++        out[ 0 + l] = c[0][l] | (c[5][l] & 7) << 5;
++        out[16 + l] = c[1][l] | (c[6][l] & 7) << 5;
++        out[32 + l] = c[2][l] | (c[7][l] & 7) << 5;
++        out[48 + l] = c[3][l] | (c[5][l] >> 3) << 6 | (c[7][l] >> 4) << 5;
++        out[64 + l] = c[4][l] | (c[6][l] >> 3) << 6 | (c[7][l] >> 3 & 1) << 5;
++    }
++    for (int p = 0; p < 8; ++p) five(24 + 5*p, out + 80 + 16*p);
++}
++// One block of PTQ1_0_R8 from the values -1, 0 and 1 of 8 rows, x[row][input], and a scale per row
++extern "C" IQK_API void iqk_ptq1_0_r8_block(const int8_t * const * x, const float * scale, void * block) {
++    auto b = (block_ptq1_0_r8 *) block;
++    uint8_t trits[1024];
++    for (int k = 0; k < 8; ++k) {
++        b->d[k] = GGML_FP32_TO_FP16(scale[k]);
++        for (int j = 0; j < 32; ++j) for (int i = 0; i < 4; ++i) trits[32*j + 4*k + i] = x[k][4*j + i] + 1;
++    }
++    ptq_pack_block(trits, (uint8_t *) b->qs);
++}
++static void ptq_unpack_block(const uint8_t * in, float * trits) {
++    for (int l = 0; l < 16; ++l) {
++        for (int p = 0; p < 8; ++p) {
++            uint8_t q = in[80 + 16*p + l];
++            for (int t = 0; t < 5; ++t, q *= 3) trits[16*(24 + 5*p + t) + l] = (float)((q >= 171) - (q < 86));
++        }
++        const int b0 = in[l], b1 = in[16 + l], b2 = in[32 + l], b3 = in[48 + l], b4 = in[64 + l];
++        const int c[8] = { b0 & 31, b1 & 31, b2 & 31, b3 & 31, b4 & 31, b0 >> 5 | (b3 >> 6) << 3, b1 >> 5 | (b4 >> 6) << 3,
++                           b2 >> 5 | (b4 >> 5 & 1) << 3 | (b3 >> 5 & 1) << 4 };
++        for (int g = 0; g < 8; ++g) {
++            trits[16*(3*g + 0) + l] = (float)(c[g]/9 - 1);
++            trits[16*(3*g + 1) + l] = (float)(c[g]/3%3 - 1);
++            trits[16*(3*g + 2) + l] = (float)(c[g]%3 - 1);
++        }
++    }
++}
++#endif
++
+ void repack_ptq1_0_r8(int nrows, int n_per_row, const block_ptq1_0 * GGML_RESTRICT x, block_ptq1_0_r8 * GGML_RESTRICT y, bool online) {
+     GGML_UNUSED(online);
+     GGML_ASSERT(nrows % QK_PTQ1_0_R8_ROWS == 0);
+@@ -12423,9 +12475,14 @@ void repack_ptq1_0_r8(int nrows, int n_per_row, const block_ptq1_0 * GGML_RESTRI
+             for (int j = 0; j < kn4; ++j) {
+                 for (int k = 0; k < QK_PTQ1_0_R8_ROWS; ++k) quants_r[QK_PTQ1_0_R8_ROWS*j + k] = quants[k*kn4 + j];
+             }
++#ifdef __aarch64__
++            // NOT the layout of upstream ik_llama.cpp, see ptq_pack_block
++            ptq_pack_block((const uint8_t *)quants_r, (uint8_t *)y[ib].qs);
++#else
+             for (int j = 0; j < QK_PTQ1_0_R8_ROWS*QK_PTQ1_0/QK_IQ1BN; ++j) {
+                 IQ1BNQuantizer::pack_1bn((const int8_t *)quants_r + QK_IQ1BN*j, y[ib].qs[j]);
+             }
++#endif
+         }
+         x += (size_t)QK_PTQ1_0_R8_ROWS*nblock;
+         y += nblock;
+@@ -12438,7 +12495,11 @@ void dequantize_row_ptq1_0_r8(const block_ptq1_0_r8 * x, float * GGML_RESTRICT y
+     const int nblock = n_per_row/QK_PTQ1_0;
+     float ftmp[QK_PTQ1_0*QK_PTQ1_0_R8_ROWS];
+     for (int ib = 0; ib < nblock; ++ib) {
++#ifdef __aarch64__
++        ptq_unpack_block((const uint8_t *)x[ib].qs, ftmp);
++#else
+         dequantize_row_iq1_bn(x[ib].qs, ftmp, QK_PTQ1_0*QK_PTQ1_0_R8_ROWS);
++#endif
+         for (int k = 0; k < QK_PTQ1_0_R8_ROWS; ++k) {
+             float d = GGML_FP16_TO_FP32(x[ib].d[k]);
+             float * yr = y + (int64_t)k*n_per_row + ib*QK_PTQ1_0;
+diff --git a/include/llama.h b/include/llama.h
+index 11e8e82..079cdd1 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -676,6 +676,11 @@ extern "C" {
+ 
+     LLAMA_API void llama_free_model(struct llama_model * model);
+ 
++    // For memory mapped MoE models that are larger than the RAM: reads the weights that every token needs into the page cache,
++    // then the experts that heat_file (JSON, see GGML_MOE_HEAT) counts most often, until only reserve bytes of the available
++    // memory are left. Nothing is locked. Call it last, when everything else has its memory. Returns the number of experts.
++    LLAMA_API int llama_warm_experts(const struct llama_model * model, const char * heat_file, size_t reserve);
++
+     LLAMA_API struct llama_context * llama_init_from_model(
+                      struct llama_model * model,
+             struct llama_context_params   params);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 76fdbc8..879bbde 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -48,6 +48,8 @@ add_library(llama
+             llama-grammar.cpp
+             llama-sampling.cpp
+             llama-mmap.cpp
++            llama-draft-head.cpp
++            llama-moe-warm.cpp
+             llama-model-loader.cpp
+             llama-load-tensors.cpp
+             llama-build-context.h
+diff --git a/src/graphs/build_inkling2.cpp b/src/graphs/build_inkling2.cpp
+index f4e21c5..6668611 100644
+--- a/src/graphs/build_inkling2.cpp
++++ b/src/graphs/build_inkling2.cpp
+@@ -388,7 +388,16 @@ ggml_cgraph * llm_build_context::build_inkling2_loop() {
+     if (lctx.dflash.capture) {
+         cb(x, "result_norm", -1);
+     }
+-    auto logits = build_output(lctx, ctx0, x, model.output, norm, cb, true);
++    ggml_tensor * logits;
++    if (model.draft_head && ggml_nrows(x) == 1 && lctx.lora_adapters.empty()) {
++        if (norm) {
++            x = ggml_fused_rms_norm(ctx0, x, norm, norm_rms_eps);
++            cb(x, "result_norm", -1);
++        }
++        logits = model.draft_head->build(ctx0, x);
++    } else {
++        logits = build_output(lctx, ctx0, x, model.output, norm, cb, true);
++    }
+     const float cap = hparams.f_final_logit_softcapping;
+     logits = ggml_softcap(ctx0, logits, 1.0f / cap, cap);
+     cb(logits, "result_output", -1);
+diff --git a/src/llama-build-context.cpp b/src/llama-build-context.cpp
+index 1af1723..9688ff8 100644
+--- a/src/llama-build-context.cpp
++++ b/src/llama-build-context.cpp
+@@ -2490,8 +2490,9 @@ llm_expert_gating_func_type   gating_op,
+ 
+     ggml_tensor * par;
+     if (can_use_fmoe && up_gate_exps && (!cache_ids || !up_gate_exps_b)) {
+-        auto hadamard_u = lctx.model.hadamard_rotation(up_exps);
+-        auto hadamard_g = lctx.model.hadamard_rotation(gate_exps);
++        // a tensor that is merged in the file carries the rotation itself
++        auto hadamard_u = lctx.model.hadamard_rotation(up_exps ? up_exps : up_gate_exps);
++        auto hadamard_g = lctx.model.hadamard_rotation(gate_exps ? gate_exps : up_gate_exps);
+         GGML_ASSERT((!hadamard_u && !hadamard_g) || (hadamard_u == hadamard_g) ||
+                 (hadamard_u && hadamard_g && *hadamard_u == *hadamard_g));
+         if (hadamard_u) {
+diff --git a/src/llama-draft-head.cpp b/src/llama-draft-head.cpp
+new file mode 100644
+index 0000000..bd5049a
+--- /dev/null
++++ b/src/llama-draft-head.cpp
+@@ -0,0 +1,243 @@
++#include "llama-draft-head.h"
++#include "llama-impl.h"
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <new>
++#include <random>
++#include <thread>
++#include <vector>
++
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
++
++extern "C" bool iqk_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
++        float * C, long stride_C, int ith, int nth);
++extern "C" void iqk_ptq1_0_r8_block(const int8_t * const * x, const float * scale, void * block);
++
++namespace {
++
++constexpr int k_group = 128;   // weights that share a scale
++constexpr int k_block = 256;   // Hadamard block
++constexpr int k_best  = 256;   // rows per thread that the real layer computes again
++constexpr int k_max_threads = 64;
++
++void hadamard(float * x, int n) {
++    for (int b = 0; b < n; b += k_block) {
++        float * y = x + b;
++        for (int i = 0; i < k_block; i += 4) {
++            const float a0 = y[i] + y[i+1], a1 = y[i] - y[i+1], a2 = y[i+2] + y[i+3], a3 = y[i+2] - y[i+3];
++            y[i] = a0 + a2; y[i+1] = a1 + a3; y[i+2] = a0 - a2; y[i+3] = a1 - a3;
++        }
++        for (int h = 4; h < k_block; h *= 2) {
++            for (int i = 0; i < k_block; i += 2*h) {
++                float * __restrict u = y + i, * __restrict v = y + i + h;
++                for (int j = 0; j < h; ++j) {
++                    const float p = u[j], q = v[j];
++                    u[j] = p + q; v[j] = p - q;
++                }
++            }
++        }
++        for (int i = 0; i < k_block; ++i) y[i] *= 1.0f/16; // 1/sqrt(256)
++    }
++}
++
++// -1, 0 or 1 for each value, and their scale: the mean of the values that are not 0, which are those above half of the scale
++float ternary(const float * x, int8_t * q) {
++    // sum and number of the absolute values above a limit
++    auto above = [x] (float limit, float & sum, float & n) {
++#ifdef __ARM_NEON
++        float32x4_t t[2] = { vdupq_n_f32(0), vdupq_n_f32(0) };
++        uint32x4_t  m[2] = { vdupq_n_u32(0), vdupq_n_u32(0) };
++        const auto l = vdupq_n_f32(limit);
++        for (int i = 0; i < k_group; i += 8) for (int k = 0; k < 2; ++k) {
++            const auto a = vabsq_f32(vld1q_f32(x + i + 4*k));
++            const auto in = vcgtq_f32(a, l);
++            t[k] = vaddq_f32(t[k], vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), in)));
++            m[k] = vsubq_u32(m[k], in);
++        }
++        sum = vaddvq_f32(vaddq_f32(t[0], t[1]));
++        n   = vaddvq_u32(vaddq_u32(m[0], m[1]));
++#else
++        sum = n = 0;
++        for (int i = 0; i < k_group; ++i) if (fabsf(x[i]) > limit) { sum += fabsf(x[i]); n += 1; }
++#endif
++    };
++    float t, n, before = 0;
++    above(-1.0f, t, n);
++    float s = 1.5f*t/k_group;
++    for (int it = 0; it < 8; ++it) {
++        above(0.5f*s, t, n);
++        if (n == 0 || n == before) break;
++        s = t/n;
++        before = n;
++    }
++    for (int i = 0; i < k_group; ++i) q[i] = (x[i] > 0.5f*s) - (x[i] < -0.5f*s);
++    return s;
++}
++
++} // namespace
++
++struct llama_draft_head::impl {
++    const ggml_tensor * out;
++    int   n, n_vocab, n_rows;            // inputs, tokens, tokens rounded up to 8
++    float cap;
++    ggml_type type = GGML_TYPE_PTQ1_0_R8;
++    size_t row;                          // bytes per row of the copy
++    char * copy = nullptr;
++    std::vector<float> sign;
++
++    // state of the computation, shared by its threads
++    std::vector<float> rotated;
++    std::vector<char>  q_copy, q_real;
++    std::vector<std::vector<float>> approx; // per thread
++    std::vector<std::vector<std::pair<float, int>>> best;
++    struct alignas(64) part { float max; double in, out; };
++    part parts[k_max_threads];
++    alignas(64) std::atomic<int> waiting{0};
++    alignas(64) std::atomic<int> passed{0};
++    std::atomic<int64_t> n_calls{0}, n_full{0};
++
++    ~impl() {
++        if (n_calls > 0) LLAMA_LOG_INFO("%s: %lld tokens, %lld with the whole output layer\n", __func__, (long long) n_calls, (long long) n_full);
++        free(copy);
++    }
++
++    void wait(int nth) {
++        if (nth == 1) return;
++        const int old = passed.load();
++        if (waiting.fetch_add(1) == nth - 1) {
++            waiting.store(0);
++            passed.fetch_add(1);
++        } else {
++            for (int i = 0; passed.load() == old; ++i) {
++#ifdef __aarch64__
++                __asm__ __volatile__("isb");
++#endif
++                if (i > 100000) std::this_thread::yield();
++            }
++        }
++    }
++
++    float capped(float v) const { return cap > 0 ? cap*tanhf(v/cap) : v; }
++
++    void compute(float * dst, const float * x, int ith, int nth) {
++        const auto t_copy = ggml_internal_get_type_traits(type), t_real = ggml_internal_get_type_traits(out->type);
++        if (ith == 0) {
++            for (int i = 0; i < n; ++i) rotated[i] = x[i]*sign[i];
++            hadamard(rotated.data(), n);
++            ggml_internal_get_type_traits(t_copy.vec_dot_type).from_float(rotated.data(), q_copy.data(), n);
++            ggml_internal_get_type_traits(t_real.vec_dot_type).from_float(x, q_real.data(), n);
++            if ((int) approx.size() < nth) { approx.resize(nth); best.resize(nth); }
++            n_calls++;
++        }
++        wait(nth);
++        const int per = (n_rows/8 + nth - 1)/nth*8, r0 = std::min(ith*per, n_rows), r1 = std::min(r0 + per, n_rows), end = std::min(r1, n_vocab);
++        auto & a = approx[ith]; auto & b = best[ith];
++        a.resize(per); b.clear();
++        part me = { -INFINITY, 0, 0 };
++        auto real = [&] (int r) {
++            float v;
++            iqk_mul_mat(1, 1, n, out->type, (const char *) out->data + r*out->nb[1], out->nb[1], t_real.vec_dot_type, q_real.data(), q_real.size(), &v, 1, 0, 1);
++            return v;
++        };
++        if (r1 > r0) {
++            iqk_mul_mat(r1 - r0, 1, n, type, copy + r0*row, row, t_copy.vec_dot_type, q_copy.data(), q_copy.size(), a.data(), r1 - r0, 0, 1);
++            // the best k_best: a heap whose top is the worst of them
++            const int m = end - r0;
++            for (int i = 0; i < std::min(m, k_best); ++i) b.emplace_back(a[i], i);
++            std::make_heap(b.begin(), b.end(), std::greater<>());
++            float limit = b.empty() ? 0 : b.front().first;
++            for (int i = k_best; i < m; ++i) {
++                if (a[i] <= limit) continue;
++                std::pop_heap(b.begin(), b.end(), std::greater<>());
++                b.back() = { a[i], i };
++                std::push_heap(b.begin(), b.end(), std::greater<>());
++                limit = b.front().first;
++            }
++            std::sort(b.begin(), b.end(), [] (auto & u, auto & v) { return u.second < v.second; }); // in the order of the memory
++            std::memcpy(dst + r0, a.data(), m*sizeof(float));
++            for (auto & e : b) {
++                dst[r0 + e.second] = real(r0 + e.second);
++                me.max = std::max(me.max, dst[r0 + e.second]);
++            }
++        }
++        parts[ith] = me;
++        wait(nth);
++        // the probability outside of the selection, relative to the best token
++        float top = -INFINITY;
++        for (int t = 0; t < nth; ++t) top = std::max(top, parts[t].max);
++        top = capped(top);
++        for (auto & e : b) { me.in += expf(capped(dst[r0 + e.second]) - top); a[e.second] = -INFINITY; }
++        // tokens that are too far below to count, even all together: n*exp(-gap) < 1e-5
++        const float gap = logf(1e5f*n_vocab), skip = cap > 0 ? (top - gap > -cap ? cap*atanhf((top - gap)/cap) : -INFINITY) : top - gap;
++        for (int i = 0; i < end - r0; ++i) if (a[i] > skip) me.out += expf(capped(a[i]) - top);
++        parts[ith] = me;
++        wait(nth);
++        double in = 0, outside = 0;
++        for (int t = 0; t < nth; ++t) { in += parts[t].in; outside += parts[t].out; }
++        if (outside > 1e-3*(in + outside)) {
++            if (ith == 0) n_full++;
++            const int each = (n_vocab + nth - 1)/nth, f0 = std::min(ith*each, n_vocab), f1 = std::min(f0 + each, n_vocab);
++            if (f1 > f0) iqk_mul_mat(f1 - f0, 1, n, out->type, (const char *) out->data + f0*out->nb[1], out->nb[1], t_real.vec_dot_type, q_real.data(), q_real.size(), dst + f0, f1 - f0, 0, 1);
++            wait(nth);
++        }
++    }
++};
++
++llama_draft_head::llama_draft_head(const ggml_tensor * output, int n_vocab, float softcap) : p(new impl) {
++    const int64_t t0 = ggml_time_us();
++    auto & h = *p;
++    h.out = output; h.n = output->ne[0]; h.n_vocab = n_vocab; h.n_rows = (n_vocab + 7)/8*8; h.cap = softcap;
++    h.row = ggml_row_size(h.type, h.n);
++    if (posix_memalign((void **) &h.copy, 4096, h.row*h.n_rows)) throw std::bad_alloc();
++    std::mt19937 rng(1);
++    h.sign.resize(h.n);
++    for (auto & s : h.sign) s = rng() & 1 ? 1.0f : -1.0f;
++    h.rotated.resize(h.n);
++    h.q_copy.resize(ggml_row_size(ggml_internal_get_type_traits(h.type).vec_dot_type, h.n));
++    h.q_real.resize(ggml_row_size(ggml_internal_get_type_traits(output->type).vec_dot_type, h.n));
++    std::atomic<int> next{0};
++    auto work = [&] {
++        std::vector<float> x(8*h.n);
++        int8_t q[8][k_group];
++        const int8_t * rows[8] = { q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7] };
++        const auto real = ggml_internal_get_type_traits(output->type);
++        const size_t block = 8*h.row/(h.n/k_group);
++        for (int g; (g = next.fetch_add(64)) < h.n_rows; ) for (int r = g; r < std::min(g + 64, h.n_rows); r += 8) {
++            std::fill(x.begin(), x.end(), 0.0f);
++            for (int i = 0; i < 8 && r + i < n_vocab; ++i) {
++                float * y = x.data() + i*h.n;
++                real.to_float((const char *) output->data + (r + i)*output->nb[1], y, h.n);
++                for (int j = 0; j < h.n; ++j) y[j] *= h.sign[j];
++                hadamard(y, h.n);
++            }
++            for (int j = 0; j < h.n/k_group; ++j) {
++                float s[8];
++                for (int i = 0; i < 8; ++i) s[i] = ternary(x.data() + i*h.n + j*k_group, q[i]);
++                iqk_ptq1_0_r8_block(rows, s, h.copy + r*h.row + j*block);
++            }
++        }
++    };
++    std::vector<std::thread> th;
++    for (int i = 0; i < std::max(1, std::min(4, (int) std::thread::hardware_concurrency())); ++i) th.emplace_back(work);
++    for (auto & t : th) t.join();
++    LLAMA_LOG_INFO("%s: ternary copy of the output layer, %.0f MiB, made in %.2f s\n", __func__, h.row*h.n_rows/1048576.0, 1e-6*(ggml_time_us() - t0));
++}
++
++llama_draft_head::~llama_draft_head() = default;
++
++ggml_tensor * llama_draft_head::build(ggml_context * ctx, ggml_tensor * x) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == p->n && ggml_nrows(x) == 1);
++    auto shape = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, p->n_vocab); // only for the shape of the result
++    return ggml_map_custom2(ctx, shape, x, [] (ggml_tensor * dst, const ggml_tensor *, const ggml_tensor * b, int ith, int nth, void * data) {
++        ((impl *) data)->compute((float *) dst->data, (const float *) b->data, ith, nth);
++    }, GGML_N_TASKS_MAX, p.get());
++}
+diff --git a/src/llama-draft-head.h b/src/llama-draft-head.h
+new file mode 100644
+index 0000000..d3dfb30
+--- /dev/null
++++ b/src/llama-draft-head.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <memory>
++
++struct ggml_context;
++struct ggml_tensor;
++
++// Output layer for one token in two steps: a ternary copy of the weights (1.75 bit, rotated) scores all tokens, then the
++// real weights score the best ones again, 256 per thread. That reads a third of the memory. All values that matter are
++// those of the real layer, bit for bit; the others are close to them. When the tokens outside the selection hold more
++// than 1e-3 of the probability (after the logit softcap), the whole real layer is computed.
++struct llama_draft_head {
++    struct impl;
++    std::unique_ptr<impl> p;
++
++    // n_vocab: used rows, the rest of the output gets the values of the real layer; softcap: 0 for none
++    llama_draft_head(const ggml_tensor * output, int n_vocab, float softcap);
++    ~llama_draft_head();
++
++    // x: normalized state, one column. Returns the logits, n_vocab values
++    ggml_tensor * build(ggml_context * ctx, ggml_tensor * x);
++};
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 1152e91..e62136f 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -2336,6 +2336,18 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
+         return;
+     }
+ 
++    // optional block size per weight, parallel to weight_names; block_size is the default
++    std::vector<int32_t> weight_block_sizes;
++    ml.get_arr("prism.hadamard.weight_block_sizes", weight_block_sizes, false);
++    uint32_t min_block = block_size;
++    for (const int32_t b : weight_block_sizes) {
++        if (b <= 0 || (b & (b - 1)) != 0 || weight_block_sizes.size() != weight_names.size()) {
++            LLAMA_LOG_WARN("%s: invalid prism.hadamard.weight_block_sizes, ignoring Hadamard rotations\n", __func__);
++            return;
++        }
++        min_block = std::min(min_block, (uint32_t) b);
++    }
++
+     std::vector<int32_t> sign_widths;
+     std::vector<int32_t> sign_values;
+     ml.get_arr("prism.hadamard.sign_widths", sign_widths, false);
+@@ -2345,7 +2357,7 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
+     {
+         size_t off = 0;
+         for (const int32_t width : sign_widths) {
+-            if (width <= 0 || width % (int64_t) block_size != 0 || off + (size_t) width > sign_values.size()) {
++            if (width <= 0 || width % (int64_t) min_block != 0 || off + (size_t) width > sign_values.size()) {
+                 LLAMA_LOG_WARN("%s: invalid prism.hadamard sign width %d, ignoring Hadamard rotations\n", __func__, width);
+                 return;
+             }
+@@ -2413,7 +2425,7 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
+         return signs;
+     };
+ 
+-    const auto fill_transform = [&](const std::string & name) {
++    const auto fill_transform = [&](const std::string & name, uint32_t block_size) {
+         llama_hadamard_transform & t = model.hadamard_map[name];
+         const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+         if (meta == nullptr) {
+@@ -2450,11 +2462,11 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
+         }
+     };
+ 
+-    for (const auto & name : weight_names) {
+-        fill_transform(name);
++    for (size_t i = 0; i < weight_names.size(); ++i) {
++        fill_transform(weight_names[i], weight_block_sizes.empty() ? block_size : (uint32_t) weight_block_sizes[i]);
+     }
+     for (const auto & name : inverse_names) {
+-        fill_transform(name);
++        fill_transform(name, block_size);
+     }
+ 
+     LLAMA_LOG_INFO("%s: PrismML Hadamard enabled: %zu rotated weights, %u sign widths, %zu inverse rows, block %u\n",
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 348f566..ab9825b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3590,9 +3590,12 @@ size_t llama_model::cache_size(int il, ggml_type type_k, ggml_type type_v, ggml_
+ 
+ const llama_hadamard_transform * llama_model::hadamard_rotation(const struct ggml_tensor * t) const {
+     // qwen4exp (Gyro) and folded lfm3 (e.g. LFM3-1.7B-Potato-Ternary) use the same prism.hadamard kvs as qwen35 (Prism)
+-    if (!t || (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_LFM3)) {
++    if (!t || (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_LFM3 && arch != LLM_ARCH_INKLING2_LOOP)) {
+         return nullptr;
+     }
+-    const auto it = hadamard_map.find(t->name);
++    auto it = hadamard_map.find(t->name);
++    if (it == hadamard_map.end() && t->view_src) {
++        it = hadamard_map.find(t->view_src->name); // e.g. the views of a looped layer's weights
++    }
+     return it != hadamard_map.end() && it->second.block_size > 0 ? &it->second : nullptr;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 6a9a114..bc23998 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "llama-draft-head.h"
++
+ #include "llama-impl.h"
+ #include "llama-arch.h"
+ #include "llama-mmap.h"
+@@ -770,6 +772,9 @@ struct llama_model {
+     // model memory mapped files
+     llama_mmaps mappings;
+ 
++    // quick output layer for single tokens, made with the first context (Inkling 2 on the CPU)
++    std::unique_ptr<llama_draft_head> draft_head;
++
+     // objects representing data potentially being locked in memory
+     llama_mlocks mlock_bufs;
+     llama_mlocks mlock_mmaps;
+diff --git a/src/llama-moe-warm.cpp b/src/llama-moe-warm.cpp
+new file mode 100644
+index 0000000..5a529d3
+--- /dev/null
++++ b/src/llama-moe-warm.cpp
+@@ -0,0 +1,164 @@
++#include "llama-impl.h"
++#include "llama-model.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <thread>
++#include <vector>
++
++#ifdef __linux__
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ 22
++#endif
++
++static int64_t available_memory() {
++    FILE * f = fopen("/proc/meminfo", "r");
++    char line[128];
++    long long kb = 0;
++    while (f && fgets(line, sizeof(line), f)) if (sscanf(line, "MemAvailable: %lld", &kb) == 1) break;
++    if (f) fclose(f);
++    return kb << 10;
++}
++
++// {"blk.0": [uses of expert 0, uses of expert 1, ...], ...}, as GGML_MOE_HEAT writes it
++static std::map<int, std::vector<double>> read_heat(const char * name) {
++    std::map<int, std::vector<double>> heat;
++    FILE * f = fopen(name, "r");
++    if (!f) return heat;
++    std::string s;
++    char buf[4096];
++    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0; ) s.append(buf, n);
++    fclose(f);
++    for (size_t at = 0; (at = s.find("\"blk.", at)) != std::string::npos; ++at) {
++        const char * c = strchr(s.c_str() + at, '[');
++        auto & v = heat[atoi(s.c_str() + at + 5)];
++        while (c && (*c == '[' || *c == ',')) {
++            char * next;
++            v.push_back(strtod(c + 1, &next));
++            while (*next == ' ' || *next == '\n') ++next;
++            c = next;
++        }
++    }
++    return heat;
++}
++
++// Drops parts of a memory mapped file from the page cache.
++struct cached_file {
++    int       fd    = -1;
++    uintptr_t first = 0, last = 0;
++    off_t     start = 0;
++
++    explicit cached_file(uintptr_t addr) { // the file that is mapped at this address
++        FILE * f = fopen("/proc/self/maps", "r");
++        char line[4096], name[4096];
++        while (f && fgets(line, sizeof(line), f)) {
++            unsigned long long a, b, o;
++            if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %4095[^\n]", &a, &b, &o, name) != 4 || addr < a || addr >= b) continue;
++            first = a; last = b; start = (off_t) o;
++            fd = open(name, O_RDONLY);
++            break;
++        }
++        if (f) fclose(f);
++    }
++    ~cached_file() { if (fd >= 0) close(fd); }
++
++    void drop(uintptr_t a, uintptr_t b) const { // whole pages
++        if (fd < 0 || a < first || b > last || a >= b) return;
++        madvise((void *) a, b - a, MADV_DONTNEED); // only takes them out of the mapping, else they stay
++        posix_fadvise(fd, start + (off_t)(a - first), (off_t)(b - a), POSIX_FADV_DONTNEED);
++    }
++};
++
++int llama_warm_experts(const struct llama_model * model, const char * heat_file, size_t reserve) {
++    struct part { uintptr_t addr; size_t len; };
++    struct expert { double heat; std::vector<part> parts; };
++    const int64_t t0 = ggml_time_us();
++    const auto heat = read_heat(heat_file);
++    std::vector<part> parts, rare;
++    std::map<std::pair<int, int>, expert> experts;
++    int64_t total = 0;
++    for (const auto & it : model->tensors_by_name) {
++        const ggml_tensor * t = it.second;
++        int il = -1;
++        if (!t->data || !t->buffer || t->view_src || !ggml_backend_buffer_is_host(t->buffer)) continue;
++        if (sscanf(t->name, "blk.%d.", &il) == 1 && strstr(t->name, "_exps.weight")) {
++            const auto h = heat.find(il);
++            for (int e = 0; e < t->ne[2]; ++e) {
++                auto & x = experts[{il, e}];
++                x.heat = h != heat.end() && e < (int) h->second.size() ? h->second[e] : 0;
++                x.parts.push_back({ (uintptr_t) t->data + e*t->nb[2], (size_t) t->nb[2] });
++            }
++        } else if (strcmp(t->name, "token_embd.weight") == 0 || (model->draft_head && strcmp(t->name, "output.weight") == 0)) {
++            // of the token table, and of the output layer behind its quick copy, only a few rows are needed
++            rare.push_back({ (uintptr_t) t->data, ggml_nbytes(t) });
++        } else {
++            parts.push_back({ (uintptr_t) t->data, ggml_nbytes(t) });
++            total += ggml_nbytes(t);
++        }
++    }
++    std::vector<const expert *> order;
++    for (const auto & e : experts) order.push_back(&e.second);
++    std::stable_sort(order.begin(), order.end(), [] (auto * a, auto * b) { return a->heat > b->heat; });
++    const int64_t room = available_memory() - (int64_t) reserve;
++    // The others go first. Reading into full memory makes Linux drop single pages all over the file (each of the Pi's 8
++    // memory nodes chooses its own), and then most experts have holes that cost an access to the storage at their first use.
++    const uintptr_t mask = sysconf(_SC_PAGESIZE) - 1;
++    const cached_file file(order.empty() ? 0 : order[0]->parts[0].addr);
++    for (const auto & p : rare) file.drop((p.addr + mask) & ~mask, (p.addr + p.len) & ~mask);
++    int kept = 0;
++    bool full = false;
++    for (const auto * e : order) {
++        int64_t size = 0;
++        for (const auto & p : e->parts) size += p.len;
++        full = full || total + size > room;
++        if (full) {
++            for (const auto & p : e->parts) file.drop((p.addr + mask) & ~mask, (p.addr + p.len) & ~mask);
++            continue;
++        }
++        parts.insert(parts.end(), e->parts.begin(), e->parts.end());
++        total += size;
++        ++kept;
++    }
++    // in the order of the file, 4 MiB at a time; this also maps the pages, so that the first use of each costs nothing
++    const size_t step = 4u << 20;
++    std::vector<part> jobs;
++    for (const auto & p : parts) for (size_t o = 0; o < p.len; o += step) jobs.push_back({ p.addr + o, std::min(step, p.len - o) });
++    std::sort(jobs.begin(), jobs.end(), [] (const part & a, const part & b) { return a.addr < b.addr; });
++    const auto in_ram = [&] (const part & p) {
++        const uintptr_t a = p.addr & ~mask, n = (p.addr + p.len - a + mask)/(mask + 1);
++        std::vector<unsigned char> pages(n);
++        if (mincore((void *) a, n*(mask + 1), pages.data()) != 0) return true;
++        return std::all_of(pages.begin(), pages.end(), [] (unsigned char v) { return v & 1; });
++    };
++    // While the first parts push older things out of the RAM, some of the new pages are lost, too: look for them and read again
++    std::atomic<size_t> failed{0};
++    size_t again = 0;
++    for (int round = 0; round < 4 && !jobs.empty(); ++round) {
++        std::atomic<size_t> next{0};
++        std::vector<std::thread> threads;
++        for (int i = 0; i < 4; ++i) threads.emplace_back([&] {
++            for (size_t j; (j = next.fetch_add(1)) < jobs.size(); ) {
++                const uintptr_t a = jobs[j].addr & ~mask, b = (jobs[j].addr + jobs[j].len + mask) & ~mask;
++                madvise((void *) a, b - a, MADV_WILLNEED);
++                if (madvise((void *) a, b - a, MADV_POPULATE_READ) != 0) failed++;
++            }
++        });
++        for (auto & t : threads) t.join();
++        jobs.erase(std::remove_if(jobs.begin(), jobs.end(), in_ram), jobs.end());
++        if (round < 3) again += jobs.size();
++    }
++    LLAMA_LOG_INFO("%s: %d MiB in RAM with %d of %d experts, %.1f s, %d parts read again, %d still incomplete%s\n", __func__, (int)(total >> 20), kept,
++            (int) order.size(), 1e-6*(ggml_time_us() - t0), (int) again, (int) jobs.size(), failed ? " (reading ahead is not possible here)" : "");
++    return kept;
++}
++#else
++int llama_warm_experts(const struct llama_model *, const char *, size_t) { return 0; }
++#endif
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 0fec23e..908ff6e 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -5167,6 +5167,7 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
+     return std::make_pair(std::move(result), max_compute);
+ }
+ 
++
+ static const llama_mmap * llama_mapping_for_data(const llama_mmaps & mappings, const void * data) {
+     const uintptr_t addr = (uintptr_t) data;
+     for (const auto & mapping : mappings) {
+@@ -10956,6 +10957,15 @@ struct llama_context * llama_init_from_model(
+         return nullptr;
+     }
+     cparams.prefetch_experts = params.prefetch_experts;
++    if (!model->draft_head && !getenv("LLAMA_WHOLE_OUTPUT") && model->arch == LLM_ARCH_INKLING2_LOOP && model->output) {
++        // the layer without the unused rows is a view, and views get their address only when a graph is computed
++        const auto * out = model->output->view_src ? model->output->view_src : model->output;
++        if (out->data && ggml_backend_buffer_is_host(out->buffer) && ggml_is_quantized(out->type)) {
++            model->draft_head.reset(new llama_draft_head(out, model->output->ne[1], hparams.f_final_logit_softcapping));
++        } else {
++            LLAMA_LOG_WARN("%s: the output layer is not in host memory, no quick output layer\n", __func__);
++        }
++    }
+     cparams.k_cache_hadamard = params.k_cache_hadamard;
+     cparams.v_cache_hadamard = params.v_cache_hadamard;
+     // Folding H into wv_b/wk_b_pp permanently mutates the model; a later context

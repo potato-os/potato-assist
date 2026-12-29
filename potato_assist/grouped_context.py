@@ -1,4 +1,4 @@
-"""Live and Static Context grouped by area, for models trained on it (lfm3-1.7b-home-assistant).
+"""Live and Static Context grouped by area, for models trained on it (lfm3-1.7b-home-assistant and its ternary version).
 
 Ported from the training pipeline's reference implementation (26 Oct 2026, sha256 7d92084c...); the model was trained
 and scored on exactly that code's output, so keep these functions byte-for-byte equivalent to it. A 2B model does not read a missing area tag reliably (asked for the

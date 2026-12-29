@@ -1,0 +1,133 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 40d98c6..665efce 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -63,6 +63,7 @@ static bool ggml_op_can_inplace(enum ggml_op op) {
+         case GGML_OP_FUSED_MUL_UNARY:
+         case GGML_OP_FUSED_RMS_NORM:
+         case GGML_OP_FMA:
++        case GGML_OP_HADAMARD:
+             return true;
+ 
+         default:
+@@ -498,6 +499,11 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+                     continue;
+                 }
+ 
++                // the signs of a Hadamard rotation can look like its input, but they must not be overwritten
++                if (node->op == GGML_OP_HADAMARD && i > 0) {
++                    break;
++                }
++
+                 // if the node's data is external, then we cannot re-use it
+                 if (!ggml_gallocr_is_own(galloc, parent)) {
+                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
+diff --git a/ggml/src/iqk/iqk_cpu_ops.cpp b/ggml/src/iqk/iqk_cpu_ops.cpp
+index 46571b7..0822adf 100644
+--- a/ggml/src/iqk/iqk_cpu_ops.cpp
++++ b/ggml/src/iqk/iqk_cpu_ops.cpp
+@@ -517,6 +517,72 @@ void fast_ht(int n, T * values) {
+     }
+     for (int i = 0; i < n; ++i) values[i] *= scale;
+ }
++
++#ifdef __ARM_NEON
++// The same for blocks of 128, optionally with the signs multiplied in before or after. x == y is allowed. The scale is
++// what 7 multiplications with 0.707106781f give in fast_ht (one unit below 1/sqrt(128)), so the results are identical.
++inline void fast_ht_128(const float * x, float * y, const float * s, bool before) {
++    const float32x4_t vscale = vdupq_n_f32(0x1.6a09e4p-4f);
++    for (int q = 0; q < 4; ++q) {
++        const float * xq = x + 32 * q;
++        float32x4_t r[8];
++        if (s && before) {
++            const float * sq = s + 32 * q;
++            for (int k = 0; k < 8; ++k) r[k] = vmulq_f32(vld1q_f32(xq + 4 * k), vld1q_f32(sq + 4 * k));
++        } else {
++            for (int k = 0; k < 8; ++k) r[k] = vld1q_f32(xq + 4 * k);
++        }
++        for (int k = 0; k < 8; k += 2) {
++            float32x4_t a = r[k], b = r[k + 1];
++            float32x4_t e = vuzp1q_f32(a, b), o = vuzp2q_f32(a, b);
++            float32x4_t s1 = vaddq_f32(e, o), d1 = vsubq_f32(e, o);
++            float32x4_t lo = vtrn1q_f32(s1, d1), hi = vtrn2q_f32(s1, d1);
++            float32x4_t s2 = vaddq_f32(lo, hi), d2 = vsubq_f32(lo, hi);
++            r[k]     = vcombine_f32(vget_low_f32(s2),  vget_low_f32(d2));
++            r[k + 1] = vcombine_f32(vget_high_f32(s2), vget_high_f32(d2));
++        }
++        for (int k = 0; k < 8; k += 2) {
++            float32x4_t a = r[k], b = r[k + 1];
++            r[k]     = vaddq_f32(a, b);
++            r[k + 1] = vsubq_f32(a, b);
++        }
++        for (int k = 0; k < 8; k += 4) {
++            for (int j = 0; j < 2; ++j) {
++                float32x4_t a = r[k + j], b = r[k + j + 2];
++                r[k + j]     = vaddq_f32(a, b);
++                r[k + j + 2] = vsubq_f32(a, b);
++            }
++        }
++        for (int j = 0; j < 4; ++j) {
++            float32x4_t a = r[j], b = r[j + 4];
++            vst1q_f32(y + 32 * q + 4 * j,       vaddq_f32(a, b));
++            vst1q_f32(y + 32 * q + 4 * (j + 4), vsubq_f32(a, b));
++        }
++    }
++    for (int k = 0; k < 8; ++k) {
++        float32x4_t a = vld1q_f32(y +  0 + 4 * k);
++        float32x4_t b = vld1q_f32(y + 32 + 4 * k);
++        float32x4_t c = vld1q_f32(y + 64 + 4 * k);
++        float32x4_t d = vld1q_f32(y + 96 + 4 * k);
++        float32x4_t abp = vaddq_f32(a, b), abm = vsubq_f32(a, b);
++        float32x4_t cdp = vaddq_f32(c, d), cdm = vsubq_f32(c, d);
++        float32x4_t o0 = vmulq_f32(vaddq_f32(abp, cdp), vscale);
++        float32x4_t o2 = vmulq_f32(vsubq_f32(abp, cdp), vscale);
++        float32x4_t o1 = vmulq_f32(vaddq_f32(abm, cdm), vscale);
++        float32x4_t o3 = vmulq_f32(vsubq_f32(abm, cdm), vscale);
++        if (s && !before) {
++            o0 = vmulq_f32(o0, vld1q_f32(s +  0 + 4 * k));
++            o1 = vmulq_f32(o1, vld1q_f32(s + 32 + 4 * k));
++            o2 = vmulq_f32(o2, vld1q_f32(s + 64 + 4 * k));
++            o3 = vmulq_f32(o3, vld1q_f32(s + 96 + 4 * k));
++        }
++        vst1q_f32(y +  0 + 4 * k, o0);
++        vst1q_f32(y + 32 + 4 * k, o1);
++        vst1q_f32(y + 64 + 4 * k, o2);
++        vst1q_f32(y + 96 + 4 * k, o3);
++    }
++}
++#endif
+ }
+ 
+ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
+@@ -544,9 +610,15 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
+             auto x = (const float *)src->data + i0;
+             auto y = (      float *)dst->data + i0;
+             auto s = (const float *)signs->data + j0;
++#ifdef __ARM_NEON
++            if (nh == 128) {
++                fast_ht_128(x, y, s, before);
++                continue;
++            }
++#endif
+             if (before) {
+                 for (int j = 0; j < nh; ++j) y[j] = x[j] * s[j];
+-            } else {
++            } else if (x != y) {
+                 std::memcpy(y, x, nh*sizeof(float));
+             }
+             fast_ht(nh, y);
+@@ -572,7 +644,13 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
+ 
+             auto x = (const float *)((const char *)src->data + i3*src->nb[3] + i2*src->nb[2] + i1*src->nb[1]) + ic*nh;
+             auto y = (      float *)((      char *)dst->data + i3*dst->nb[3] + i2*dst->nb[2] + i1*dst->nb[1]) + ic*nh;
+-            std::memcpy(y, x, nh*sizeof(float));
++#ifdef __ARM_NEON
++            if (nh == 128) {
++                fast_ht_128(x, y, nullptr, false);
++                continue;
++            }
++#endif
++            if (x != y) std::memcpy(y, x, nh*sizeof(float));
+             fast_ht(nh, y);
+         }
+         return;

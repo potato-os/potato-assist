@@ -1,11 +1,12 @@
-"""Potato Assist controller: one model at a time, three engines, a voice, Pi telemetry.
+"""Potato Assist controller: one model at a time, four engines, a voice, Pi telemetry.
 
 Serves the chat and voice UI and a small API on :8080 (ingress and LAN), runs llama-server on a loopback port,
 and proxies the OpenAI-compatible routes to it. Text to speech (Phonon) is in voice.py, answering Home Assistant's
 Wyoming connections on :10200. Engines:
   ik      ik_llama.cpp 804ee29        Bonsai 2 (PQ2_0 / Q2_0)
   millie  millie-runtime 8b55b87 + Golem patch series 520266146a39 (hot experts on the CPU)
-  llama   llama.cpp eb4e244           LFM3 / LFM3-VL (not yet in ik_llama.cpp)
+  iklfm3  ik_llama.cpp 4502d8e + Potato patches  ternary LFM3 and Inkling 2 Mini, with images
+  llama   llama.cpp b13747            LFM3 / LFM3-VL Q4_0
 """
 
 import asyncio
@@ -39,6 +40,8 @@ SETTINGS_FILE = DATA / "settings.json"
 OPTIONS_FILE = DATA / "options.json"
 SHARE = Path(os.environ.get("POTATO_SHARE", "/share/potato-assist"))  # models and debug files, visible over Samba
 MODEL_DIR = SHARE / "models"
+STATE_DIR = SHARE / "state"  # the Home Assistant prompt as read by a large model, see "ssd_state" in MODELS
+HERE = Path(__file__).resolve().parent
 WWW = Path(os.environ.get("POTATO_WWW", "/www"))
 ENGINE_ROOT = os.environ.get("POTATO_ENGINES", "/opt/engines")
 ENGINE_HOST = "127.0.0.1"
@@ -55,7 +58,8 @@ def free_port():
 ENGINES = {
     "ik": {"label": "ik_llama.cpp 804ee29", "server": f"{ENGINE_ROOT}/ik/llama-server"},
     "millie": {"label": "millie-runtime 8b55b87 + Golem 520266146a39", "server": f"{ENGINE_ROOT}/millie/llama-server"},
-    "llama": {"label": "llama.cpp eb4e244", "server": f"{ENGINE_ROOT}/llama/llama-server"},
+    "iklfm3": {"label": "ik_llama.cpp 4502d8e + Potato patches", "server": f"{ENGINE_ROOT}/iklfm3/llama-server"},
+    "llama": {"label": "llama.cpp b13747", "server": f"{ENGINE_ROOT}/llama/llama-server"},
 }
 
 BONSAI_FILES = {
@@ -90,6 +94,23 @@ SPECULATIVE = {
 }
 SPEC_OFF = {"speculative": "off"}
 MODELS = {
+    # Ternary LFM3-1.7B (Triolet) with Hadamard-folded weights, trained for Home Assistant on the Live Context grouped by
+    # area, like the model below. Mainline runs it correctly but reads prompts five times slower (no batched Q2_0 kernel);
+    # ik repacks it to Q2_0_R8 at load. Its vision file is its own: the projector was retrained for the ternary model, and
+    # the stock LFM3-VL one gives nonsense.
+    "lfm3-1.7b-home-assistant-ternary": {
+        "label": "LFM3 1.7B Home Assistant Ternary", "engine": "iklfm3", "size": "2B", "family": "lfm3", "quant": "Q2_0",
+        "repo": "Slomin/lfm3-1.7b-home-assistant-ternary", "file": "lfm3-1.7b-home-assistant-ternary-v0.3.gguf",
+        "sha256": "7299fd7000d4f588bc2c168216e4095da122ae24f7bedbb53007202e556b196c", "bytes": 496578624,
+        "mmproj": ("mmproj-lfm3-1.7b-home-assistant-ternary-v0.3-Q8_0.gguf",
+                   "98996e84c09e93d1406f4dc9cd5b40860850690214ede6b4dacdf64a62fe134e", 203031904),
+        "sampler": ["--temp", "0.1", "--top-k", "50", "--top-p", "1.0", "--min-p", "0", "--repeat-penalty", "1.1"],
+        "context": "grouped",
+        "repack": True,
+        "note": "Recommended. Ternary LFM3 1.7B trained for Home Assistant: about 1 GB of RAM instead of 2.6 GB, writes twice "
+                "as fast.",
+        "defaults": {**COMMON_PARAMS},
+    },
     # Fine-tuned for Home Assistant from LFM3-VL-2B's QAD Q4_0 file: same layout and chat template, so it shares the
     # stock vision projector. Trained and scored on the Live Context grouped by area (grouped_context).
     "lfm3-1.7b-home-assistant": {
@@ -101,9 +122,38 @@ MODELS = {
                    "c5c5b58d544a18da919172d2d0368090ea1a4a351b6feb7f8a326a264a5918ab", 203031872),
         "sampler": ["--temp", "0.1", "--top-k", "50", "--top-p", "1.0", "--min-p", "0", "--repeat-penalty", "1.1"],
         "context": "grouped",
-        "note": "Recommended. LFM3-VL 2B fine-tuned for Home Assistant tool calls. ~6 s per Assist request on a Pi 5.",
-        "flash_attn": "off",
-        "defaults": {**COMMON_PARAMS, "ubatch": 128, "kv_type": "f16"},
+        "note": "LFM3-VL 2B fine-tuned for Home Assistant tool calls, the default before 0.5.0. Reads pictures and documents "
+                "better than the ternary model.",
+        "defaults": {**COMMON_PARAMS},
+    },
+    # 26B of experts in 6.6 GB on an 8 GB Pi: the file stays on the SSD and is memory-mapped (expert_files.py). For that
+    # it is repacked once into the engine's own weight layout ("prepared"), which replaces the download.
+    "inkling-2-mini-potato-ternary": {
+        "label": "Inkling 2 Mini Potato Ternary", "engine": "iklfm3", "size": "26B", "family": "inkling2", "quant": "PTQ1_0",
+        "repo": "Slomin/Inkling-2-Mini-Potato-Ternary", "file": "Inkling-2-Mini-Potato-Ternary.gguf",
+        "sha256": "ce8f8ad9c8faccd147df16a8198d5824922e261b0164004d61fa8d46b29509d5", "bytes": 6592104096,
+        # v2: three trits in 5 bits where that fits (0.4.1). The engine reads only this layout, a v1 file gives garbage.
+        "prepared": "Inkling-2-Mini-Potato-Ternary-pi5-v2.gguf", "older": ["Inkling-2-Mini-Potato-Ternary-pi5-v1.gguf"],
+        "mmproj": ("mmproj-Inkling-2-Mini-Potato-Ternary-Q4_0.gguf",
+                   "dff9ff8342037e772612c054560c57ce2b1018ace6b8ff8a936b226e39f2bde9", 188100256),
+        # Missing experts are read ahead by 4 threads. All free RAM holds experts, so everything else is kept small: no
+        # prompt cache in RAM, the Home Assistant prompt is on the SSD instead ("ssd_state"), and the layers that look
+        # back 1024 tokens (40 of 48 passes) store no more than 1536 (--swa-compress).
+        # With that a checkpoint holds the whole window, 130 MB instead of 4: only the two last prompt ends are kept.
+        # --defer-experts: else the loader reads all 6.5 GB first, more than fits, and Linux drops pages from everywhere.
+        "args": ["--batch-size", "512", "-prexp", "-prexp-t", "4", "-mtmd-fa", "on", "--swa-compress", "--defer-experts",
+                 "--ctx-checkpoints", "2", "--ctx-checkpoints-interval", "0"],
+        "cache_ram": 0, "ssd_state": True,
+        # Last step of loading: the engine reads the experts that other texts used most until 900 MB of the available
+        # memory are left. Linux takes that RAM back when Home Assistant needs it.
+        "env": {"LLAMA_WARM_EXPERTS": str(HERE / "inkling2_heat.json"), "LLAMA_WARM_RESERVE_MB": "900"},
+        "reasoning_format": "auto", "user_turn": "<|message_user|>",
+        # It thinks before every answer, even at its thinking level 0: with thinking off, <|content_thinking|> is forbidden.
+        "thinking_token": 200008,
+        "note": "26B mixture of experts, 6.6 GB: needs an NVMe drive and the 8 GB Pi. Rare experts are read from the SSD. "
+                "Reads ~20 tok/s, writes ~3.5 to 4 tok/s, answers about an image after ~20 s. "
+                "The first start prepares the file (needs 14 GB free, about 2 minutes).",
+        "defaults": {**COMMON_PARAMS, "ubatch": 512},
     },
     "lfm3-vl-2b": {
         "label": "LFM3-VL 2B", "engine": "llama", "size": "2B", "family": "lfm3", "quant": "Q4_0",
@@ -114,10 +164,9 @@ MODELS = {
         # The model card's recommended sampler.
         "sampler": ["--temp", "0.1", "--top-k", "50", "--top-p", "1.0", "--min-p", "0", "--repeat-penalty", "1.1"],
         "note": "Liquid AI's 2B vision model, quantization-aware Q4_0. General purpose; not tuned for Home Assistant.",
-        # Pi 5 sweeps: f16 KV + ubatch 128 read prompts ~5% faster than q8_0 + 512 (93 vs 88 tok/s), and flash
-        # attention off made HA-like turns 12% faster (generation 8.9 -> 10.3 tok/s).
-        "flash_attn": "off",
-        "defaults": {**COMMON_PARAMS, "ubatch": 128, "kv_type": "f16"},
+        # Pi 5, b13747, at 2,560 tokens of context: flash attention + q8_0 KV read 81 tok/s, without it (f16) 53; eb4e244
+        # was fastest without (75), before llama.cpp 12ab5979 took the native f16 dot product off ARM.
+        "defaults": {**COMMON_PARAMS},
     },
     "bonsai-2-2b": {
         "label": "Bonsai 2 2B", "engine": "ik", "size": "2B",
@@ -132,6 +181,22 @@ MODELS = {
         "defaults": {**COMMON_PARAMS, "threads": 3, "ubatch": 512, "hot_experts": 32, "hot_bias": "1", "map_dense": False},
     },
 }
+
+# The versions before, to switch back to. Each version needs its own vision file.
+MODELS["lfm3-1.7b-home-assistant-ternary-v0.2"] = {
+    **MODELS["lfm3-1.7b-home-assistant-ternary"], "label": "LFM3 1.7B Home Assistant Ternary v0.2",
+    "file": "lfm3-1.7b-home-assistant-ternary-v0.2.gguf",
+    "sha256": "848b6f6ea66c0ed826f94b696169a97cf3fa24e7715820ec50fb272d18818cfe", "bytes": 496578624,
+    "mmproj": ("mmproj-lfm3-1.7b-home-assistant-ternary-v0.2-Q8_0.gguf",
+               "51691d40c29b640d54ae243ba6487cb0cdeae2d6377ad0626657c69cec3e67ec", 203031904),
+    "note": "The version before v0.3. Weaker at loose device names and colours."}
+MODELS["lfm3-1.7b-home-assistant-ternary-v0.1"] = {
+    **MODELS["lfm3-1.7b-home-assistant-ternary"], "label": "LFM3 1.7B Home Assistant Ternary v0.1",
+    "file": "lfm3-1.7b-home-assistant-ternary-v0.1.gguf",
+    "sha256": "8fcfed7fab6dbcac70d6aa5e0d1396df81791c43158eebf58fba2f2a35bab098", "bytes": 496578624,
+    "mmproj": ("mmproj-lfm3-1.7b-home-assistant-ternary-v0.1-Q8_0.gguf",
+               "3d48f048e326079d8d823309f24b41a5d2f12cf1040055bc4b1c05da9079431b", 203031904),
+    "note": "The first version. Weaker at delayed commands and script modes."}
 
 PARAM_SPECS = {
     "threads": {"label": "Threads", "type": "int", "min": 1, "max": 4},
@@ -157,7 +222,7 @@ PARAM_SPECS = {
 
 def model_file(model_id, params):
     m = MODELS[model_id]
-    if m["engine"] in ("millie", "llama"):
+    if "file" in m:
         return m["repo"], m["file"], m["sha256"], m["bytes"]
     fmt = params.get("format", "PQ2_0")
     if "files" in m:
@@ -165,6 +230,15 @@ def model_file(model_id, params):
         return None, f"{m['file_prefix']}-{fmt}.gguf", sha, size
     sha, size = BONSAI_FILES[m["size"]][fmt]
     return (f"prism-ml/Ternary-Bonsai-2-{m['size']}-gguf", f"Ternary-Bonsai-2-{m['size']}-{fmt}.gguf", sha, size)
+
+
+# Downloads that are replaced by a file made from them on this Pi (see "prepared" in MODELS).
+PREPARED = {m["file"]: m["prepared"] for m in MODELS.values() if "prepared" in m}
+
+
+def local_path(file):
+    """Where a model file is on this Pi: the prepared file if the model has one, else the download."""
+    return MODEL_DIR / PREPARED.get(file, file)
 
 
 def mmproj_file(model_id):
@@ -192,10 +266,13 @@ def engine_args(model_id, params, path, port):
             "--flash-attn", m.get("flash_attn", "on"), "--jinja", "--no-warmup"]
     if p.get("vision"):
         args += ["--mmproj", str(MODEL_DIR / mmproj_file(model_id)[1]), "--image-max-tokens", str(p["image_tokens"])]
-    if m["engine"] == "ik":
-        args += ["--cache-ram", "1024", "--reasoning-format", "none",
+    if m["engine"] in ("ik", "iklfm3"):
+        args += ["--cache-ram", str(m.get("cache_ram", 1024)), "--reasoning-format", m.get("reasoning_format", "none"),
                  "--chat-template-kwargs", '{"enable_thinking": false}']
-        if p.get("format") == "PQ2_0":
+        if m.get("ssd_state"):
+            args += ["--slot-save-path", str(STATE_DIR)]
+        args += m.get("args", [])
+        if p.get("format") == "PQ2_0" or m.get("repack"):
             args.append("-rtr")
         if SPECULATIVE.get(p.get("speculative")):
             args += ["--spec-type", SPECULATIVE[p["speculative"]]]
@@ -223,6 +300,14 @@ def engine_args(model_id, params, path, port):
             args += ["--lora", str(MODEL_DIR / m["lora"])]
         args += m.get("sampler", [])
     return args
+
+
+def without_thinking(model_id, req):
+    """Forbid the token that opens the model's thoughts, unless this request asks for thinking."""
+    token = MODELS[model_id].get("thinking_token")
+    if token and not (req.get("chat_template_kwargs") or {}).get("enable_thinking"):
+        req["logit_bias"] = [[token, False]]
+    return req
 
 
 def clean_params(model_id, params):
@@ -443,6 +528,7 @@ class Engine:
         self.proc = None
         self.url = None
         self.model_dir = MODEL_DIR
+        self.state_dir = STATE_DIR
         self.logs = deque(maxlen=200)
         self._file_locks = {}
         self._task = None
@@ -513,19 +599,24 @@ class Engine:
         wanted = [model_file(self.model, self.params)]
         if self.params.get("vision"):
             wanted.append(mmproj_file(self.model))
-        path = MODEL_DIR / wanted[0][1]
+        path = local_path(wanted[0][1])
         try:
-            if not all((MODEL_DIR / f[1]).exists() for f in wanted):
+            if not all(self.has_file(f[1]) for f in wanted):
                 self.state = "downloading"
                 await self.fetch_files(wanted)
             self.state, self.message = "loading", "starting engine"
+            if not path.exists():
+                await self.prepare(MODEL_DIR / wanted[0][1], path)
             started = time.time()
+            if MODELS[self.model].get("ssd_state"):
+                STATE_DIR.mkdir(parents=True, exist_ok=True)
             port = free_port()
             self.url = f"http://{ENGINE_HOST}:{port}"
             args = engine_args(self.model, self.params, path, port)
             self.logs.append("$ " + " ".join(args))
             self.proc = await asyncio.create_subprocess_exec(
-                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, **MODELS[self.model].get("env", {})})
             reader = asyncio.create_task(self._pump_logs(self.proc))
             async with aiohttp.ClientSession() as session:
                 while True:
@@ -536,6 +627,10 @@ class Engine:
                             if r.status == 200:
                                 break
                     await asyncio.sleep(1)
+            if "LLAMA_WARM_EXPERTS" in MODELS[self.model].get("env", {}) and len(wanted) > 1:
+                # The engine has its own copy of the picture model; the file only takes the place of experts in the page cache.
+                with contextlib.suppress(OSError), open(local_path(wanted[1][1]), "rb") as f:
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             self.load_seconds = round(time.time() - started, 1)
             self.loaded_at = time.time()
             self.state, self.message = "ready", ""
@@ -550,6 +645,61 @@ class Engine:
         except Exception as err:
             log.exception("engine run failed")
             self.state, self.message = "error", str(err)[:600]
+
+    async def run_tool(self, *command):
+        """Run a helper program to its end, with its output in the engine log; cancelling the task stops it."""
+        self.logs.append("$ " + " ".join(map(str, command)))
+        proc = await asyncio.create_subprocess_exec(*map(str, command), stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT)
+        try:
+            tail = deque(maxlen=3)
+            async for line in proc.stdout:
+                text = line.decode(errors="replace").strip()
+                if text:
+                    tail.append(text)
+            if await proc.wait():
+                raise RuntimeError(f"{Path(str(command[0])).name} failed ({proc.returncode}): " + " | ".join(tail))
+            self.logs.extend(tail)
+        except RuntimeError as err:
+            self.logs.append(str(err))
+            raise
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    async def prepare(self, source, target):
+        """Make the file the engine maps from the download, then delete the download: the layout with the fast kernels,
+        which otherwise exists only in RAM, and 8 bit control matrices. output.weight keeps its layout (its row count
+        does not fit)."""
+        part = target.with_suffix(".tmp")
+        try:
+            self.need_space(source.stat().st_size)
+            self.message = "preparing the file for this Pi (once, about 2 minutes)"
+            await self.run_tool(Path(ENGINES[MODELS[self.model]["engine"]]["server"]).with_name("llama-quantize"),
+                                "--repack", "--repack-pattern", r"^blk\.", source, part, "PTQ1_0", "4")
+            await self.run_tool("python3", HERE / "expert_files.py", "control8", part)
+            part.rename(target)
+        finally:
+            part.unlink(missing_ok=True)
+        source.unlink()
+        for name in MODELS[self.model].get("older", []):  # made for an earlier engine
+            (MODEL_DIR / name).unlink(missing_ok=True)
+
+    @staticmethod
+    def need_space(size):
+        free = shutil.disk_usage(MODEL_DIR).free
+        if free < size + (1 << 30):
+            raise RuntimeError(f"not enough space in {MODEL_DIR}: {(size + (1 << 30)) / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
+
+    def server_id(self):
+        """Changes with every build of the loaded model's engine."""
+        stat = os.stat(ENGINES[MODELS[self.model]["engine"]]["server"])
+        return [stat.st_size, int(stat.st_mtime)]
+
+    @staticmethod
+    def has_file(file):
+        return local_path(file).exists() or (MODEL_DIR / file).exists()
 
     async def _pump_logs(self, proc):
         # With debug-engine in the share, keep the whole engine log too: trace output outruns the 200-line buffer.
@@ -574,7 +724,7 @@ class Engine:
         for repo, file, sha, size in files:
             path = MODEL_DIR / file
             async with self._file_locks.setdefault(file, asyncio.Lock()):
-                if not path.exists():
+                if not self.has_file(file):
                     await self._download(repo, file, sha, size, path)
 
     async def _download(self, repo, file, sha, size, path):
@@ -582,6 +732,7 @@ class Engine:
             raise RuntimeError(f"{file} is a local model; copy it into {MODEL_DIR}")
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
         part = path.with_suffix(path.suffix + ".part")
+        self.need_space(size * (2 if file in PREPARED else 1) - (part.stat().st_size if part.exists() else 0))
         self.download = {"file": file, "done": part.stat().st_size if part.exists() else 0, "total": size}
         url = f"https://huggingface.co/{repo}/resolve/main/{file}"
         headers = {"Range": f"bytes={self.download['done']}-"} if self.download["done"] else {}
@@ -632,7 +783,7 @@ def default_model():
         opt = json.loads(OPTIONS_FILE.read_text()).get("default_model")
     except (OSError, ValueError):
         opt = None
-    return opt if opt in MODELS else "lfm3-1.7b-home-assistant"
+    return opt if opt in MODELS else "lfm3-1.7b-home-assistant-ternary"
 
 
 # ---------------------------------------------------------------- HTTP
@@ -649,7 +800,7 @@ async def api_status(request):
         params = clean_params(mid, settings.get("params", {}).get(mid))
         _, file, _, size = model_file(mid, params)
         _, vfile, _, vsize = mmproj_file(mid)
-        downloaded = (MODEL_DIR / file).exists() and (not params.get("vision") or (MODEL_DIR / vfile).exists())
+        downloaded = engine.has_file(file) and (not params.get("vision") or engine.has_file(vfile))
         models[mid] = {"label": m["label"], "engine": m["engine"], "note": m["note"], "defaults": m["defaults"],
                        "params": params, "file": file, "bytes": size + (vsize if params.get("vision") else 0),
                        "downloaded": downloaded}
@@ -692,6 +843,9 @@ async def proxy(request, path=None):
         return web.json_response({"error": {"message": f"model not ready ({engine.state})"}}, status=503)
     url = f"{engine.url}/{path or request.match_info['tail']}"
     body = await request.read()
+    if "thinking_token" in MODELS[engine.model] and url.endswith("/v1/chat/completions"):
+        with contextlib.suppress(ValueError, AttributeError):  # the engine reports a malformed request
+            body = json.dumps(without_thinking(engine.model, json.loads(body))).encode()
     headers = {k: v for k, v in request.headers.items() if k.lower() in ("content-type", "accept", "authorization")}
     session = request.app["client"]
     async with session.request(request.method, url, params=request.query, data=body, headers=headers) as upstream:
@@ -750,7 +904,7 @@ def main():
     app["voice"].register(app.router)
     app.router.add_route("*", "/v1/{tail:.*}", proxy_v1)
     OllamaAPI(app, MODELS, engine, model_file, mmproj_file, clean_params,
-              lambda mid: clean_params(mid, app["settings"].get("params", {}).get(mid))).register(app.router)
+              lambda mid: clean_params(mid, app["settings"].get("params", {}).get(mid)), without_thinking).register(app.router)
     app.router.add_route("*", "/{tail:(?:completion|completions|tokenize|detokenize|apply-template|props|slots).*}", proxy)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

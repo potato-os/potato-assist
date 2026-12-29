@@ -1,0 +1,188 @@
+diff --git a/ggml/src/iqk/iqk_gemm_legacy_quants.cpp b/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
+index a703559..7424d02 100644
+--- a/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
++++ b/ggml/src/iqk/iqk_gemm_legacy_quants.cpp
+@@ -5017,53 +5017,111 @@ inline void qx_0_q8_0_dot(const int8x16_t * qx, const int8_t * qy, int32x4_t& su
+     sumi2 = vdotq_laneq_s32(sumi2, qx[8+7], y.val[1], 3);
+ }
+ 
++// 8 rows x 4 columns over nb4 groups of 4 blocks; acc holds 8 floats per column. In assembly because GCC 14 moves the
++// sums to memory and back around the SDOTs. Weights are streamed, two registers per 4 activations. The order of the
++// float operations is that of the intrinsics version: acc = fma(acc, scale*dy, sum).
++// v0-v7 acc, v8-v11 dy, v12-v15 activations, v16-v23 sums, v24-v31 weights, scales and products
++#define IQK_R8_SDOT(W0, W1, L) \
++    "sdot v16.4s, v" #W0 ".16b, v12.4b[" #L "]\n" "sdot v17.4s, v" #W1 ".16b, v12.4b[" #L "]\n" \
++    "sdot v18.4s, v" #W0 ".16b, v13.4b[" #L "]\n" "sdot v19.4s, v" #W1 ".16b, v13.4b[" #L "]\n" \
++    "sdot v20.4s, v" #W0 ".16b, v14.4b[" #L "]\n" "sdot v21.4s, v" #W1 ".16b, v14.4b[" #L "]\n" \
++    "sdot v22.4s, v" #W0 ".16b, v15.4b[" #L "]\n" "sdot v23.4s, v" #W1 ".16b, v15.4b[" #L "]\n"
++#define IQK_R8_LOAD_Y(O) \
++    "ldr q12, [%[y0], #" #O "]\n" "ldr q13, [%[y1], #" #O "]\n" "ldr q14, [%[y2], #" #O "]\n" "ldr q15, [%[y3], #" #O "]\n"
++#define IQK_R8_BLOCK(K, Y1, Y2) \
++    IQK_R8_LOAD_Y(Y1) \
++    "ldp q24, q25, [%[w], #16]\n"  "movi v16.2d, #0\n" "movi v17.2d, #0\n" "movi v18.2d, #0\n" "movi v19.2d, #0\n" \
++    "ldp q26, q27, [%[w], #48]\n"  "movi v20.2d, #0\n" "movi v21.2d, #0\n" "movi v22.2d, #0\n" "movi v23.2d, #0\n" \
++    "ldp q28, q29, [%[w], #80]\n"  IQK_R8_SDOT(24, 25, 0) \
++    "ldp q30, q31, [%[w], #112]\n" IQK_R8_SDOT(26, 27, 1) \
++    "ldp q24, q25, [%[w], #144]\n" IQK_R8_SDOT(28, 29, 2) \
++    "ldp q26, q27, [%[w], #176]\n" IQK_R8_SDOT(30, 31, 3) \
++    IQK_R8_LOAD_Y(Y2) \
++    "ldp q28, q29, [%[w], #208]\n" IQK_R8_SDOT(24, 25, 0) \
++    "ldp q30, q31, [%[w], #240]\n" IQK_R8_SDOT(26, 27, 1) \
++    "ldr q25, [%[w]]\n" "add %[w], %[w], #272\n" IQK_R8_SDOT(28, 29, 2) \
++    "fcvtl v24.4s, v25.4h\n" "fcvtl2 v25.4s, v25.8h\n" IQK_R8_SDOT(30, 31, 3) \
++    "fmul v26.4s, v24.4s, v8.s[" #K "]\n"  "scvtf v16.4s, v16.4s\n" "fmul v27.4s, v25.4s, v8.s[" #K "]\n"  "scvtf v17.4s, v17.4s\n" \
++    "fmul v28.4s, v24.4s, v9.s[" #K "]\n"  "scvtf v18.4s, v18.4s\n" "fmul v29.4s, v25.4s, v9.s[" #K "]\n"  "scvtf v19.4s, v19.4s\n" \
++    "fmul v30.4s, v24.4s, v10.s[" #K "]\n" "scvtf v20.4s, v20.4s\n" "fmul v31.4s, v25.4s, v10.s[" #K "]\n" "scvtf v21.4s, v21.4s\n" \
++    "fmul v12.4s, v24.4s, v11.s[" #K "]\n" "scvtf v22.4s, v22.4s\n" "fmul v13.4s, v25.4s, v11.s[" #K "]\n" "scvtf v23.4s, v23.4s\n" \
++    "fmla v0.4s, v26.4s, v16.4s\n" "fmla v1.4s, v27.4s, v17.4s\n" "fmla v2.4s, v28.4s, v18.4s\n" "fmla v3.4s, v29.4s, v19.4s\n" \
++    "fmla v4.4s, v30.4s, v20.4s\n" "fmla v5.4s, v31.4s, v21.4s\n" "fmla v6.4s, v12.4s, v22.4s\n" "fmla v7.4s, v13.4s, v23.4s\n"
++
++inline void q8_0_r8_q8_0_8x4(int64_t nb4, const block_q8_0_r8 * iq8, const block_q8_0_x4 * const * y, float * acc) {
++    static_assert(sizeof(block_q8_0_r8) == 272 && sizeof(block_q8_0_x4) == 136, "unexpected block layout");
++    if (nb4 <= 0) return;
++    auto w = (const char *)iq8;
++    auto y0 = (const char *)y[0], y1 = (const char *)y[1], y2 = (const char *)y[2], y3 = (const char *)y[3];
++    __asm__ __volatile__(
++        "ldp q0, q1, [%[acc]]\n" "ldp q2, q3, [%[acc], #32]\n" "ldp q4, q5, [%[acc], #64]\n" "ldp q6, q7, [%[acc], #96]\n"
++        "1:\n"
++        "ldr d8, [%[y0]], #8\n" "ldr d9, [%[y1]], #8\n" "ldr d10, [%[y2]], #8\n" "ldr d11, [%[y3]], #8\n"
++        "fcvtl v8.4s, v8.4h\n" "fcvtl v9.4s, v9.4h\n" "fcvtl v10.4s, v10.4h\n" "fcvtl v11.4s, v11.4h\n"
++        IQK_R8_BLOCK(0,  0, 16)
++        IQK_R8_BLOCK(1, 32, 48)
++        IQK_R8_BLOCK(2, 64, 80)
++        IQK_R8_BLOCK(3, 96, 112)
++        "subs %[n], %[n], #1\n"
++        "add %[y0], %[y0], #128\n" "add %[y1], %[y1], #128\n" "add %[y2], %[y2], #128\n" "add %[y3], %[y3], #128\n"
++        "b.ne 1b\n"
++        "stp q0, q1, [%[acc]]\n" "stp q2, q3, [%[acc], #32]\n" "stp q4, q5, [%[acc], #64]\n" "stp q6, q7, [%[acc], #96]\n"
++        : [n] "+r"(nb4), [w] "+r"(w), [y0] "+r"(y0), [y1] "+r"(y1), [y2] "+r"(y2), [y3] "+r"(y3)
++        : [acc] "r"(acc)
++        : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
++          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
++}
++#undef IQK_R8_BLOCK
++#undef IQK_R8_LOAD_Y
++#undef IQK_R8_SDOT
++
++// 8 rows x M columns, blocks ib0 ... nb - 1, sums added to acc
++template <int M>
++inline void q8_0_r8_q8_0_cols(int ib0, int nb, const block_q8_0_r8 * iq8, const block_q8_0_x4 * const * y, float32x4_t * acc) {
++    int8x16_t qx[16];
++    int32x4_t sumi1, sumi2;
++    for (int ib = ib0; ib < nb; ++ib) {
++        const bool x4 = ib < 4*(nb/4);
++        auto scales16 = vld1q_f16((const float16_t *)iq8[ib].d);
++        auto scales1 = vcvt_f32_f16(vget_low_f16 (scales16));
++        auto scales2 = vcvt_f32_f16(vget_high_f16(scales16));
++        for (int j = 0; j < 16; ++j) qx[j] = vld1q_s8(iq8[ib].qs + 16*j);
++        for (int iy = 0; iy < M; ++iy) {
++            auto & y4 = y[iy][ib/4];
++            auto & y1 = ((const block_q8_0 *)y[iy])[ib];
++            qx_0_q8_0_dot(qx, x4 ? y4.qs + 32*(ib%4) : y1.qs, sumi1, sumi2);
++            auto dy = vdupq_n_f32(GGML_FP16_TO_FP32(x4 ? y4.d[ib%4] : y1.d));
++            acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], vmulq_f32(scales1, dy), vcvtq_f32_s32(sumi1));
++            acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], vmulq_f32(scales2, dy), vcvtq_f32_s32(sumi2));
++        }
++    }
++}
++
++// 8 rows x M columns, results to columns iy0 ... iy0 + M - 1
++template <int M>
++inline void q8_0_r8_q8_0_strip(int nb, const block_q8_0_r8 * iq8, const block_q8_0_x4 * const * y, const DataInfo& info, int ix, int iy0) {
++    float32x4_t acc[2*M] = {};
++    int ib0 = 0;
++    if constexpr (M == 4) {
++        ib0 = 4*(nb/4);
++        q8_0_r8_q8_0_8x4(nb/4, iq8, y, (float *)acc);
++    }
++    q8_0_r8_q8_0_cols<M>(ib0, nb, iq8, y, acc);
++    for (int iy = 0; iy < M; ++iy) {
++        info.store(ix+0, iy0+iy, acc[2*iy+0]);
++        info.store(ix+4, iy0+iy, acc[2*iy+1]);
++    }
++}
++
+ template <int nrc_y>
+ void mul_mat_q8_0_r8_q8_0(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+     GGML_ASSERT(nrc_x%8 == 0);
+     Q8<nrc_y, block_q8_0_x4> q8(info);
+-    int nb = n / QK8_0;
+-    float32x4_t acc[2*nrc_y] = {};
+-    int8x16_t qx[16];
+-    float d8[4*nrc_y];
++    const int nb = n / QK8_0;
+     for (int ix = 0; ix < nrc_x; ix += 8) {
+-        const block_q8_0_r8 * iq8 = (const block_q8_0_r8 *)((const char *)vx + ix*bx);
+-        for (int ib4 = 0; ib4 < nb/4; ++ib4) {
+-            for (int iy = 0; iy < nrc_y; ++iy) {
+-                vst1q_f32(d8+4*iy, vcvt_f32_f16(vld1_f16((const float16_t *)q8.y[iy][ib4].d)));
+-            }
+-            for (int k = 0; k < 4; ++k) {
+-                auto scales16 = vld1q_f16((const float16_t *)iq8[4*ib4+k].d);
+-                auto scales1 = vcvt_f32_f16(vget_low_f16 (scales16));
+-                auto scales2 = vcvt_f32_f16(vget_high_f16(scales16));
+-                for (int j = 0; j < 16; ++j) qx[j] = vld1q_s8(iq8[4*ib4+k].qs + 16*j);
+-                int32x4_t sumi1, sumi2;
+-                for (int iy = 0; iy < nrc_y; ++iy) {
+-                    qx_0_q8_0_dot(qx, q8.y[iy][ib4].qs+32*k, sumi1, sumi2);
+-                    auto dy = vdupq_n_f32(d8[4*iy+k]);
+-                    acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], vmulq_f32(scales1, dy), vcvtq_f32_s32(sumi1));
+-                    acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], vmulq_f32(scales2, dy), vcvtq_f32_s32(sumi2));
+-                }
+-            }
+-        }
+-        for (int ib = 4*(nb/4); ib < nb; ++ib) {
+-            auto scales16 = vld1q_f16((const float16_t *)iq8[ib].d);
+-            auto scales1 = vcvt_f32_f16(vget_low_f16 (scales16));
+-            auto scales2 = vcvt_f32_f16(vget_high_f16(scales16));
+-            for (int j = 0; j < 16; ++j) qx[j] = vld1q_s8(iq8[ib].qs + 16*j);
+-            int32x4_t sumi1, sumi2;
+-            for (int iy = 0; iy < nrc_y; ++iy) {
+-                auto qy = (const block_q8_0 *)q8.y[iy];
+-                qx_0_q8_0_dot(qx, qy[ib].qs, sumi1, sumi2);
+-                auto dy = vdupq_n_f32(GGML_FP16_TO_FP32(qy[ib].d));
+-                acc[2*iy+0] = vfmaq_f32(acc[2*iy+0], vmulq_f32(scales1, dy), vcvtq_f32_s32(sumi1));
+-                acc[2*iy+1] = vfmaq_f32(acc[2*iy+1], vmulq_f32(scales2, dy), vcvtq_f32_s32(sumi2));
+-            }
+-        }
+-        for (int iy = 0; iy < nrc_y; ++iy) {
+-            info.store(ix+0, iy, acc[2*iy+0]);
+-            info.store(ix+4, iy, acc[2*iy+1]);
+-            acc[2*iy] = acc[2*iy+1] = vdupq_n_f32(0.f);
+-        }
++        auto iq8 = (const block_q8_0_r8 *)((const char *)vx + ix*bx);
++        q8_0_r8_q8_0_strip<(nrc_y < 4 ? nrc_y : 4)>(nb, iq8, q8.y, info, ix, 0);
++        if constexpr (nrc_y > 4) q8_0_r8_q8_0_strip<nrc_y - 4>(nb, iq8, q8.y + 4, info, ix, 4);
+     }
+ }
+ 
+diff --git a/ggml/src/iqk/iqk_mul_mat.cpp b/ggml/src/iqk/iqk_mul_mat.cpp
+index 368bb10..5a4504a 100644
+--- a/ggml/src/iqk/iqk_mul_mat.cpp
++++ b/ggml/src/iqk/iqk_mul_mat.cpp
+@@ -807,7 +807,12 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
+              dequant_type != etypeA && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny) &&
+              Nx%MulMat::num_rows(ggml_type(dequant_type)) == 0) {
+ 
++#ifdef __aarch64__
++        // 16 converted rows and 8 columns fit in a 64 kB first level cache (tested on a Cortex-A76)
++        const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 ? 16 : 32;
++#else
+         constexpr int k_x_step = 32;
++#endif
+ 
+         auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
+         GGML_ASSERT(Nx%num_rows == 0);
+@@ -1081,7 +1086,12 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
+     if (auto dequant_type = f8_q80 ? f8_q80_type(Nx, Ny) : typeA == GGML_TYPE_F8_E4M3_KS ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA && Nx%MulMat::num_rows(dequant_type) == 0) {
+         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
+ 
++#ifdef __aarch64__
++            // 16 converted rows and 8 columns fit in a 64 kB first level cache (tested on a Cortex-A76)
++            const int k_x_step = dequant_type == GGML_TYPE_Q8_0_R8 ? 16 : 64;
++#else
+             constexpr int k_x_step = 64;
++#endif
+ 
+             auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
+             GGML_ASSERT(Nx%num_rows == 0);
