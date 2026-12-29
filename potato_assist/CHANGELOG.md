@@ -5,6 +5,8 @@
 - The files of `lfm3-1.7b-home-assistant-ternary` are public on Hugging Face now, so the app downloads all three versions itself.
 - `lfm3-1.7b-home-assistant-ternary-v0.2` uses the published v0.2 files: the same weights as the test files before, under another name.
 - llama.cpp's build no longer downloads a web page that the app does not use (as in the published 0.2.0).
+- Updating from 0.2.0: Home Assistant's Ollama agent still asks for `lfm3-1.7b-home-assistant`, and the app switches back to it on each
+  request. To use the new default, choose `lfm3-1.7b-home-assistant-ternary` in the agent's settings.
 
 ## 0.5.5
 
