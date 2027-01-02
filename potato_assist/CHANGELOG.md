@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.7
+
+- Voice devices no longer stop working after a reboot. When Home Assistant asked before the Whisper app had started, Potato Assist
+  offered only its voice, and Home Assistant then had no speech to text ("No speech-to-text provider for: stt.potato_assist") until
+  its Wyoming entry was reloaded. Now the app remembers what Whisper offers and says so while Whisper is still starting.
+- Speech to text is also offered when the voice is turned off in the app or could not start.
+
 ## 0.5.6
 
 - The files of `lfm3-1.7b-home-assistant-ternary` are public on Hugging Face now, so the app downloads all three versions itself.

@@ -1,5 +1,5 @@
 name: Potato Assist
-version: "0.5.6"
+version: "0.5.7"
 slug: potato_assist
 description: A local LLM and voice for Home Assistant's Assist, running on your Raspberry Pi 5. From Potato OS.
 url: https://github.com/potato-os/potato-assist

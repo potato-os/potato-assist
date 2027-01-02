@@ -80,7 +80,8 @@ To train your own wake word (for example with an openWakeWord trainer), you need
 ideally through the speaker that will listen for it. Potato Assist records them by voice:
 
 1. In your voice assistant's pipeline, set **Speech-to-text** to **Potato Assist**. It passes everything to the
-   Whisper app unchanged, so recognition is the same as before.
+   Whisper app unchanged, so recognition is the same as before. If you installed Whisper after Potato Assist, reload
+   Potato Assist once under **Settings > Devices & services > Wyoming Protocol**, so Home Assistant sees it.
 2. Add an automation with conversation triggers on `wake word recording saved {n} of {t}` (and `finished`, `empty`)
    that answers with the count, so the speaker tells you how many you have.
 3. In the Voice tab, set a **Clip name** (it names the files and the ZIP) and a **Target**, and turn on

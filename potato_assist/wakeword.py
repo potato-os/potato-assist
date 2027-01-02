@@ -14,6 +14,7 @@ as a ZIP from the Voice tab. Clips go to /share/potato-assist/wakeword/<clip nam
 import array
 import asyncio
 import contextlib
+import copy
 import io
 import json
 import logging
@@ -29,6 +30,8 @@ from aiohttp import web
 log = logging.getLogger("potato-assist.wakeword")
 
 STT_UPSTREAM = os.environ.get("POTATO_STT_UPSTREAM", "core-whisper:10300")
+STT_ANSWER_S = 3  # Home Assistant gives up on the whole answer after 5 s
+STT_FORGET_S = 3600  # Whisper has been gone for so long that it was probably removed
 MARK = "wake word recording"  # transcripts the HA automation listens for
 _FILE_RE = re.compile(r"^[a-z0-9_]+_\d{8}-\d{6}_\d{3}\.wav$")
 
@@ -217,32 +220,69 @@ class Recorder:
 
 
 class SttProxy:
-    """Pass Home Assistant's Wyoming transcription requests to Whisper, letting the recorder see each turn."""
+    """Pass Home Assistant's Wyoming transcription requests to Whisper, letting the recorder see each turn.
 
-    def __init__(self, recorder):
+    Home Assistant decides only once, when it loads the Wyoming entry, whether there is speech to text. After a
+    reboot it often asks before Whisper has started, so Whisper's last answer is kept in the app's settings
+    ("whisper_info") and given until Whisper answers again."""
+
+    def __init__(self, recorder, settings, save_settings):
         self.recorder = recorder
+        self.settings = settings
+        self.save_settings = save_settings
+        self.missing_since = None  # when Whisper first didn't answer, None while it does
         host, _, port = STT_UPSTREAM.rpartition(":")
         self.host, self.port = host or STT_UPSTREAM, int(port or 10300)
         self.requests = 0
 
     async def describe(self, read_event, encode_event, event_data):
-        """Whisper's info event data, or None when it can't be reached."""
+        """Whisper's info event data, its last known one while it can't be reached, or None. The caller may change it."""
+        info = None
+        with contextlib.suppress(OSError, EOFError, asyncio.TimeoutError, ValueError):
+            info = await asyncio.wait_for(self._ask(read_event, encode_event, event_data), STT_ANSWER_S)
+        if info is not None:
+            self.missing_since = None
+            if info.get("asr"):
+                self._remember({"asr": info["asr"]})
+            return info
+        now = time.monotonic()
+        if self.missing_since is None:
+            self.missing_since = now
+            log.info("Whisper (%s:%s) does not answer yet%s", self.host, self.port,
+                     "; offering the speech to text it had before" if self.settings.get("whisper_info") else "")
+        elif now - self.missing_since > STT_FORGET_S:
+            self._remember(None)
+        return copy.deepcopy(self.settings.get("whisper_info"))
+
+    async def learn(self, read_event, encode_event, event_data):
+        """Ask until Whisper answers once: Home Assistant may not ask again before the next reboot."""
+        while True:
+            await self.describe(read_event, encode_event, event_data)
+            if self.missing_since is None:
+                return
+            await asyncio.sleep(30)
+
+    def _remember(self, info):
+        if info == self.settings.get("whisper_info"):
+            return
+        self.settings["whisper_info"] = copy.deepcopy(info)
         try:
-            r, w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port), 5)
-        except (OSError, asyncio.TimeoutError):
-            return None
+            self.save_settings(self.settings)
+        except OSError as err:
+            log.warning("could not save what Whisper offers: %s", err)
+
+    async def _ask(self, read_event, encode_event, event_data):
+        r, w = await asyncio.open_connection(self.host, self.port)
         try:
             w.write(encode_event({"type": "describe"}, {}))
             await w.drain()
-            while (ev := await asyncio.wait_for(read_event(r), 10)) is not None:
+            while (ev := await read_event(r)) is not None:
                 header, data, _ = ev
                 if header.get("type") == "info":
                     return event_data(header, data)
-        except (OSError, asyncio.TimeoutError, ValueError):
             return None
         finally:
             w.close()
-        return None
 
     async def session(self, first, reader, writer, read_event, encode_event, event_data):
         up_r, up_w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port), 5)

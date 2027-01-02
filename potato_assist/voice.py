@@ -133,10 +133,11 @@ class Voice:
         self._task = None
         self._lock = asyncio.Lock()
         self._server = None
+        self._learning = None
         self._discovered = False
         self.hostname = socket.gethostname()
         self.recorder = Recorder(self, share)
-        self.stt = SttProxy(self.recorder)
+        self.stt = SttProxy(self.recorder, settings, save_settings)
         self.tiny = TinyVoca(share, self.logs)
 
     # ------------------------------------------------------------ server process
@@ -321,10 +322,13 @@ class Voice:
     async def serve_wyoming(self):
         self._server = await asyncio.start_server(self._client, "0.0.0.0", WYOMING_PORT)
         log.info("Wyoming text to speech on :%s", WYOMING_PORT)
+        self._learning = asyncio.create_task(self.stt.learn(read_event, encode_event, event_data))
 
     async def close(self):
         if self._server:
             self._server.close()
+        if self._learning:
+            self._learning.cancel()
         await self.stop()
 
     def _info(self, header, data):
@@ -340,10 +344,10 @@ class Voice:
 
     async def _wait_ready(self, seconds=30):
         for _ in range(seconds * 2):
-            if self.state == "ready":
-                return True
+            if self.state in ("ready", "off", "error"):
+                break
             await asyncio.sleep(0.5)
-        return False
+        return self.state == "ready"
 
     async def _describe(self):
         """One info event for both services: Phonon's voice (as one "Potato Assist" voice) and Whisper's
